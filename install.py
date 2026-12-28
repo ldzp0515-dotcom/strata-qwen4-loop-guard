@@ -15,6 +15,10 @@ HERE = Path(__file__).resolve().parent
 VERSION = "0.1.96"
 MODULE = "strata_loop_guard.py"
 CONFIG = "qwen-loop-guard.json"
+NOTICES = {
+    "LICENSE": "qwen-loop-guard.LICENSE",
+    "THIRD_PARTY_NOTICES.md": "qwen-loop-guard.NOTICES.md",
+}
 HUNK = re.compile(r"@@ -(\d+),(\d+) \+(\d+),(\d+) @@")
 HEADERS = ["--- a/serve/server.py", "+++ b/serve/server.py"]
 
@@ -98,6 +102,22 @@ def replace_server(path: Path, expected: bytes, data: bytes) -> None:
     os.replace(pending, path)
 
 
+def missing_notices(folder: Path) -> dict[Path, bytes]:
+    """Preflight both notices before writing either. Never replace local files."""
+    missing = {}
+    for source, target in NOTICES.items():
+        path = folder / target
+        check_path(path)
+        data = (HERE / source).read_bytes()
+        if not data.strip():
+            raise ValueError(f"Empty license file: {source}")
+        if not path.exists():
+            missing[path] = data
+        elif path.read_bytes().replace(b"\r\n", b"\n") != data.replace(b"\r\n", b"\n"):
+            raise ValueError(f"Different notice already exists: {path.name}. Review manually.")
+    return missing
+
+
 def run(control: Path, mode: str) -> str:
     control = control.resolve(strict=True)
     version = control / "VERSION"
@@ -122,7 +142,7 @@ def run(control: Path, mode: str) -> str:
             raise ValueError("No active V4 installation with matching backup")
         compile(original, str(server), "exec")
         replace_server(server, current, original)
-        return "Restored server.py. Backup, module and JSON retained. Restart Strata."
+        return "Restored server.py. Backup, module, JSON and notices retained. Restart Strata."
 
     for path in (module, config):
         check_path(path)
@@ -135,9 +155,20 @@ def run(control: Path, mode: str) -> str:
     if policy.info()["version"] != 4:
         raise ValueError("Unexpected guard version")
     status = "enabled" if policy.enabled else "disabled"
+    pending_notices = missing_notices(folder)
     if mode == "check" or installed:
         if not installed or not module.is_file() or not config.is_file():
             raise ValueError("No complete V4 installation with matching backup")
+        if pending_notices:
+            if mode == "check":
+                raise ValueError("V4 installed without complete license notices. Run --apply to add them.")
+            if mode == "preview":
+                return "V4 installed. Run --apply to add missing license notices. Dry run, no changes."
+            if mode != "apply":
+                raise ValueError("Unknown operation")
+            for path, data in pending_notices.items():
+                create(path, data)
+            return "Added missing V4 license notices only. No restart needed."
         return f"V4 installed on disk. Guard {status}. This does not check a running process."
     if mode == "preview":
         return f"Compatible with Control {VERSION}. Guard {status}. Dry run, no changes."
@@ -145,6 +176,8 @@ def run(control: Path, mode: str) -> str:
         raise ValueError("Unknown operation")
 
     # Activate the hook last. Existing policy customizations are never replaced.
+    for path, data in pending_notices.items():
+        create(path, data)
     if not backup.exists():
         create(backup, original)
     if not module.exists():

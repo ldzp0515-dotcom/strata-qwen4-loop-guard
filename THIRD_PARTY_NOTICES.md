@@ -2,7 +2,7 @@
 
 ## Strata
 
-The upstream source context and changes derived from [Niko1221/Strata](https://github.com/Niko1221/Strata) in `server.patch` retain the [upstream license](https://github.com/Niko1221/Strata/blob/main/LICENSE). This notice is for Strata. It does not license model weights, tokenizer data or other software separately distributed by third parties.
+The pre-existing code from [Niko1221/Strata](https://github.com/Niko1221/Strata), including source excerpts in `server.patch`, remains under the [upstream MIT license](https://github.com/Niko1221/Strata/blob/main/LICENSE) reproduced below. MITNC-1.1 covers the original contributions to this project, including the new guard logic. Its restrictions do not apply to the pre-existing Strata code. Model weights and tokenizer data are distributed separately under their respective terms.
 
 ```text
 MIT License

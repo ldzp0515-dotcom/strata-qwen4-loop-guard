@@ -1,6 +1,6 @@
 # Strata Qwen4 Loop Guard V4
 
-[中文说明](README.md) · [Server diff](server.patch) · [Default policy](qwen-loop-guard.json)
+[中文说明](README.md) · [Download v4.0.1](https://github.com/ldzp0515-dotcom/strata-qwen4-loop-guard/archive/refs/tags/v4.0.1.zip) · [Server diff](server.patch) · [Default policy](qwen-loop-guard.json) · [MITNC-1.1](LICENSE)
 
 An independent patch for **Strata Control 0.1.96** and Qwen4. It targets repeated reasoning, repetitive prose and duplicate tool calls in long sessions. The release uses the same guard logic and policy as the original local integration. It loads the policy from the server directory so it can run without a custom dashboard.
 
@@ -51,4 +51,10 @@ The release passed 16 core tests and 91 replay tests on Windows with Python 3.12
 
 Heuristics can miss paraphrases or stop intentionally repetitive text. Forced tools, structured responses, insufficient room and a second duplicate may prevent continuation. Deduplication depends on the history supplied by the client. Tool executors remain responsible for authorization and idempotency. Use synthetic examples when reporting issues.
 
-Upstream [Niko1221/Strata](https://github.com/Niko1221/Strata) credits and license are in [third-party notices](THIRD_PARTY_NOTICES.md).
+## License
+
+Original contributions are available under [MITNC-1.1 (MIT + No Capture)](LICENSE), identified by `LicenseRef-MITNC-1.1`. This source-available license permits commercial use subject to its conditions and the exclusions in Section 2. Keep the full license, copyright and attribution notices when copying or redistributing the work. See the [license text](LICENSE) for the full terms.
+
+Pre-existing code from [Niko1221/Strata](https://github.com/Niko1221/Strata), including excerpts in `server.patch`, retains its [MIT license](THIRD_PARTY_NOTICES.md). The MITNC restrictions apply only to this project's original contributions.
+
+Starting with `v4.0.1`, the installer places both notices in `serve/qwen-loop-guard.LICENSE` and `serve/qwen-loop-guard.NOTICES.md`. For a matching installation made with the public `v4` installer, run the new installer with `--apply` to add missing notices without rewriting the server, module or policy. The notices remain after rollback.

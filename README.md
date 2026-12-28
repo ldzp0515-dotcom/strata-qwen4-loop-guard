@@ -4,7 +4,7 @@
 
 减少 Qwen4 在长对话中反复思考、正文复读和重复调用工具的情况。适合通过 Strata 的 OpenAI 兼容接口使用工具的客户端，例如 OpenCode。**模型与分词器不随补丁发布。**
 
-[下载 V4 源码包](https://github.com/ldzp0515-dotcom/strata-qwen4-loop-guard/archive/refs/tags/v4.zip) · [查看服务端改动](server.patch) · [默认配置](qwen-loop-guard.json) · [English](README.en.md)
+[下载 v4.0.1 源码包](https://github.com/ldzp0515-dotcom/strata-qwen4-loop-guard/archive/refs/tags/v4.0.1.zip) · [查看服务端改动](server.patch) · [默认配置](qwen-loop-guard.json) · [MITNC-1.1](LICENSE) · [English](README.en.md)
 
 ## V4 如何处理重复
 
@@ -94,4 +94,10 @@ python -B install.py --control "<CONTROL>" --restore
 - 去重记录限于当前用户轮，依赖客户端传入历史。不能保证外部操作恰好执行一次。写入类工具仍应自行处理权限、确认和幂等。
 - 请用合成示例报告问题，附上版本、触发动作及预期行为。不要公开真实对话、文件内容、令牌、私有地址或原始日志。
 
-本项目独立维护。上游项目为 [Niko1221/Strata](https://github.com/Niko1221/Strata)，其版权与 MIT 许可见 [第三方声明](THIRD_PARTY_NOTICES.md)。
+## 许可证
+
+本项目的原创部分采用 [MITNC-1.1（MIT + No Capture）](LICENSE)，标识为 `LicenseRef-MITNC-1.1`。这是一份源码可用许可证。未被第 2 条排除的使用者遵守许可条件后可以商用。复制或再分发时请保留完整许可证、版权和相关声明。具体条件以[许可原文](LICENSE)为准。
+
+[Strata](https://github.com/Niko1221/Strata) 原有代码（含 `server.patch` 中引自上游的片段）继续适用 [MIT 许可](THIRD_PARTY_NOTICES.md)。MITNC-1.1 的限制仅适用于本项目的原创贡献。
+
+从 `v4.0.1` 起，安装器把两份声明保存到 `serve/qwen-loop-guard.LICENSE` 和 `serve/qwen-loop-guard.NOTICES.md`。使用此前公开版 `v4` 安装器的用户可用新版 `--apply` 补齐声明。原模块、配置与服务端补丁匹配时，这一步不会重新写入它们。回退后声明仍会保留。
