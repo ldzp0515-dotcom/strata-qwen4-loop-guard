@@ -1,0 +1,16 @@
+{
+  "enabled": true,
+  "check_every_tokens": 256,
+  "reasoning_literal": 0.25,
+  "reasoning_numeric": 0.20,
+  "reasoning_second_hit": "end_thinking",
+  "content_enabled": true,
+  "content_literal": 0.55,
+  "content_numeric": 0.65,
+  "content_confirmations": 2,
+  "tool_dedup": true,
+  "resume_after_duplicate": true,
+  "recent_calls": 8,
+  "read_limit": 2,
+  "failed_limit": 2
+}

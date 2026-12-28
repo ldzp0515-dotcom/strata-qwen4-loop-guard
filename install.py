@@ -1,0 +1,182 @@
+"""Offline installer for Strata Control 0.1.96. Without flags, only inspect files."""
+from __future__ import annotations
+
+import argparse
+import os
+from pathlib import Path
+import re
+import stat
+import sys
+
+sys.dont_write_bytecode = True
+from strata_loop_guard import Policy
+
+HERE = Path(__file__).resolve().parent
+VERSION = "0.1.96"
+MODULE = "strata_loop_guard.py"
+CONFIG = "qwen-loop-guard.json"
+HUNK = re.compile(r"@@ -(\d+),(\d+) \+(\d+),(\d+) @@")
+HEADERS = ["--- a/serve/server.py", "+++ b/serve/server.py"]
+
+
+def patched_server(raw: bytes) -> bytes:
+    """Apply this release's unified diff in memory. No fuzzy or offset matching."""
+    bom = b"\xef\xbb\xbf" if raw.startswith(b"\xef\xbb\xbf") else b""
+    text = raw[len(bom):].decode("utf-8")
+    newline = "\r\n" if "\r\n" in text else "\n"
+    if "\r" in text.replace(newline, "") or ("\n" in text.replace(newline, "")):
+        raise ValueError("Mixed or unsupported line endings in server.py")
+    text = text.replace(newline, "\n")
+    if "qwen_guard_revision =" in text or "qwen_guard_policy" in text:
+        raise ValueError("Existing guard hook found. Do not stack installations.")
+    src = text.split("\n")
+    diff = (HERE / "server.patch").read_text(encoding="utf-8").splitlines()
+    if diff[:2] != HEADERS:
+        raise ValueError("Unexpected patch target")
+    out = []
+    cursor, i, count = 0, 2, 0
+    while i < len(diff):
+        header = HUNK.fullmatch(diff[i])
+        if not header:
+            raise ValueError(f"Invalid patch header on line {i + 1}")
+        start, old_len, dest, new_len = map(int, header.groups())
+        start -= 1
+        i += 1
+        old, new = [], []
+        while i < len(diff) and not diff[i].startswith("@@"):
+            line = diff[i]
+            if not line or line[0] not in " +-":
+                raise ValueError(f"Invalid patch body on line {i + 1}")
+            if line[0] != "+":
+                old.append(line[1:])
+            if line[0] != "-":
+                new.append(line[1:])
+            i += 1
+        if len(old) != old_len or len(new) != new_len:
+            raise ValueError(f"Truncated patch near server.py line {start + 1}")
+        if start < cursor or src[start:start + old_len] != old:
+            raise ValueError(f"Source mismatch near server.py line {start + 1}. No offset search.")
+        out.extend(src[cursor:start])
+        if len(out) != dest - 1:
+            raise ValueError("Inconsistent target line numbers")
+        out.extend(new)
+        cursor = start + old_len
+        count += 1
+    if count != 19:
+        raise ValueError(f"Expected 19 patch hunks, got {count}")
+    out.extend(src[cursor:])
+    result = bom + newline.join(out).encode("utf-8")
+    compile(result, "serve/server.py", "exec")
+    return result
+
+
+def check_path(path: Path) -> None:
+    if path.is_symlink() or path.resolve() != path:
+        raise ValueError(f"Refusing redirected path: {path}")
+    if path.exists() and not path.is_file():
+        raise ValueError(f"Expected a regular file: {path}")
+
+
+def create(path: Path, data: bytes) -> None:
+    with path.open("xb") as f:
+        f.write(data)
+        f.flush()
+        os.fsync(f.fileno())
+
+
+def replace_server(path: Path, expected: bytes, data: bytes) -> None:
+    # Stage on the same volume. A failed/interrupted install never silently
+    # overwrites a leftover staging file or an independently updated server.
+    pending = path.with_name(path.name + ".loop-guard-v4.pending")
+    check_path(pending)
+    if path.read_bytes() != expected:
+        raise ValueError("server.py changed during preflight")
+    create(pending, data)
+    pending.chmod(stat.S_IMODE(path.stat().st_mode))
+    if path.read_bytes() != expected:
+        raise ValueError("server.py changed during staging. Review the pending file.")
+    os.replace(pending, path)
+
+
+def run(control: Path, mode: str) -> str:
+    control = control.resolve(strict=True)
+    version = control / "VERSION"
+    actual = version.read_text(encoding="utf-8-sig").strip()
+    if actual != VERSION:
+        raise ValueError(f"Only Control {VERSION} is supported (found {actual!r})")
+    folder = control / "serve"
+    server = folder / "server.py"
+    backup = folder / "server.py.before-loop-guard-v4"
+    module, config = folder / MODULE, folder / CONFIG
+    for path in (server, backup):
+        check_path(path)
+    current = server.read_bytes()
+    original = backup.read_bytes() if backup.exists() else current
+    modified = patched_server(original)
+    if current not in (original, modified):
+        raise ValueError("The server differs from both the backup and V4. Review changes manually.")
+    installed = current == modified
+
+    if mode == "restore":
+        if not installed:
+            raise ValueError("No active V4 installation with matching backup")
+        compile(original, str(server), "exec")
+        replace_server(server, current, original)
+        return "Restored server.py. Backup, module and JSON retained. Restart Strata."
+
+    for path in (module, config):
+        check_path(path)
+    module_data = (HERE / MODULE).read_bytes()
+    compile(module_data, str(module), "exec")
+    if module.exists() and module.read_bytes() != module_data:
+        raise ValueError("A different module already exists. Refusing to overwrite it.")
+    policy_file = config if config.exists() else HERE / CONFIG
+    policy = Policy.read(policy_file)
+    if policy.info()["version"] != 4:
+        raise ValueError("Unexpected guard version")
+    status = "enabled" if policy.enabled else "disabled"
+    if mode == "check" or installed:
+        if not installed or not module.is_file() or not config.is_file():
+            raise ValueError("No complete V4 installation with matching backup")
+        return f"V4 installed on disk. Guard {status}. This does not check a running process."
+    if mode == "preview":
+        return f"Compatible with Control {VERSION}. Guard {status}. Dry run, no changes."
+    if mode != "apply":
+        raise ValueError("Unknown operation")
+
+    # Activate the hook last. Existing policy customizations are never replaced.
+    if not backup.exists():
+        create(backup, original)
+    if not module.exists():
+        create(module, module_data)
+    if not config.exists():
+        create(config, (HERE / CONFIG).read_bytes())
+    if backup.read_bytes() != original or module.read_bytes() != module_data or Policy.read(config) != policy:
+        raise ValueError("Files changed during installation. No server activation.")
+    replace_server(server, current, modified)
+    return f"Installed V4. Guard {status}. Restart Strata to load the hook."
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--control", required=True, type=Path,
+                        help="Control root containing VERSION and serve/server.py")
+    options = parser.add_mutually_exclusive_group()
+    for name, help_text in (
+        ("apply", "save the original and install V4"),
+        ("check", "verify installed files on disk"),
+        ("restore", "restore the matching original server, keeping sidecar files"),
+    ):
+        options.add_argument("--" + name, action="store_const", dest="mode",
+                             const=name, help=help_text)
+    args = parser.parse_args()
+    try:
+        print(run(args.control, args.mode or "preview"))
+    except (OSError, TypeError, ValueError, SyntaxError) as exc:
+        print(f"V4: {exc}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

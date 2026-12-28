@@ -1,0 +1,54 @@
+# Strata Qwen4 Loop Guard V4
+
+[中文说明](README.md) · [Server diff](server.patch) · [Default policy](qwen-loop-guard.json)
+
+An independent patch for **Strata Control 0.1.96** and Qwen4. It targets repeated reasoning, repetitive prose and duplicate tool calls in long sessions. The release uses the same guard logic and policy as the original local integration. It loads the policy from the server directory so it can run without a custom dashboard.
+
+## Behavior
+
+- With Strata reasoning recovery set to `recover`, V4 detects repeated phrases and numeric variations. It can lower the effort for a recovery pass and then try to close reasoning if repetition persists.
+- Prose detection looks for repetition that is still present at the end of the response. By default it requires two confirmations. It skips fenced code and selected structured patterns.
+- Tool matching compares names and canonical JSON arguments in the current user turn. A confirmed edit can invalidate a previous read of the same literal Windows path. Repeated writes remain guarded.
+- If a duplicate read precedes a distinct allowed read in a parallel batch, V4 can preserve that later call. When no usable call was delivered, an eligible request can resume **once** within its remaining output and context limits. The guard never executes a tool.
+
+## Install and roll back
+
+Use Python 3.12 from the repository root. Replace `<CONTROL>` with the directory containing `VERSION` and `serve/server.py`. Check the Python Control version independently of the GPU backend. Start with a dry run and stop the target service before applying the patch.
+
+```sh
+python -B install.py --control "<CONTROL>"
+python -B install.py --control "<CONTROL>" --apply
+python -B install.py --control "<CONTROL>" --check
+```
+
+For reasoning recovery, merge `"reasoning_loop_recovery": "recover"` into the active Strata model service JSON. Keep all other settings. Start the service again. The installer only works on disk and does not start a process, make network requests or change model configuration. Do not stack this patch on a custom installation with an existing guard hook.
+
+The installer checks 19 source hunks, keeps `serve/server.py.before-loop-guard-v4` and adds the module and policy next to the server. To tune the policy, edit the installed `serve/qwen-loop-guard.json` and restart. Check for `[qwen-loop]` in service logs or `strata_loop_guard` in the last supported OpenAI streaming chunk after an action. Guard V4 uses server hook revision 2.
+
+To roll back, stop the service, run the command below and restart. The matching original server is restored. The backup, helper module and JSON remain in place. Revert any manual model configuration changes separately.
+
+```sh
+python -B install.py --control "<CONTROL>" --restore
+```
+
+Upgrades can replace the hook. Restore before upgrading and verify compatibility again. The installer rejects other Control versions.
+
+## Tests and limitations
+
+Run the standard library tests without installing Strata.
+
+```sh
+python -B -m unittest discover -s tests -p test_core.py -v
+```
+
+For offline integration tests, use a patched **isolated copy** with the default policy, Strata dependencies and a matching Qwen4 tokenizer directory containing `vocab.json`, `merges.txt`, `token_type.json`, `tokenizer.json` and `chat_template.jinja`.
+
+```sh
+python -B tests/replay.py --control "<CONTROL>" --tokenizer "<TOKENIZER>" -q
+```
+
+The release passed 16 core tests and 91 replay tests on Windows with Python 3.12 and Control 0.1.96. The suite covers 120 read-batch permutations, cancellation, streaming, concurrent requests and long-context budgets. It uses the actual tokenizer, parser and loopback HTTP stack with scripted model output. No model weights, live conversations or real tool executions are needed.
+
+Heuristics can miss paraphrases or stop intentionally repetitive text. Forced tools, structured responses, insufficient room and a second duplicate may prevent continuation. Deduplication depends on the history supplied by the client. Tool executors remain responsible for authorization and idempotency. Use synthetic examples when reporting issues.
+
+Upstream [Niko1221/Strata](https://github.com/Niko1221/Strata) credits and license are in [third-party notices](THIRD_PARTY_NOTICES.md).

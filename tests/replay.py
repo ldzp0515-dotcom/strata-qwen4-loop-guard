@@ -1,0 +1,1020 @@
+"""Offline replay with a real Strata tokenizer, parser, and HTTP stack; no inference."""
+import argparse
+import contextlib
+import io
+import json
+import pathlib
+import sys
+import threading
+import unittest
+
+if not __debug__:
+    raise RuntimeError("Do not use Python -O for regression tests")
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("--control", type=pathlib.Path, required=True)
+parser.add_argument("--tokenizer", type=pathlib.Path, required=True)
+args, remaining = parser.parse_known_args()
+sys.argv[1:] = remaining
+control = args.control.resolve(strict=True)
+tp = args.tokenizer.resolve(strict=True)
+sys.path[:0] = [str(control), str(control / "tools")]
+
+from serve import server as S, strata_loop_guard as L
+from serve.strata_loop_guard import Policy, scores, history, Guard
+from serve.frontend import ChatTemplate, openai_to_messages
+from serve.qwen4_dialect import effort_kwargs
+import strata_tokenizer as ST
+
+assert pathlib.Path(S.__file__).resolve() == control / "serve" / "server.py"
+assert pathlib.Path(L.__file__).resolve() == control / "serve" / "strata_loop_guard.py"
+P = S.Service.qwen_guard_policy
+assert isinstance(P, Policy) and P.info()["version"] == 4
+cfg = {"model_name": "qwen4-local-test", "reasoning_loop_recovery": "recover"}
+vocab=json.loads((tp/'vocab.json').read_text('utf-8'))
+tokens=[None]*len(vocab)
+for w,i in vocab.items(): tokens[i]=w
+merges=[m for m in (tp/'merges.txt').read_text('utf-8').split('\n') if m]
+types=json.loads((tp/'token_type.json').read_text('utf-8'))
+tc=json.loads((tp/'tokenizer.json').read_text('utf-8'))
+tok=ST.Tokenizer(tokens,merges,types,tc.get('pre') or 'qwen35',tc.get('special_ids') or None,normalizer=tc.get('normalizer'))
+template=ChatTemplate(tp/'chat_template.jinja')
+
+class Replay(S.MockEngine):
+    def __init__(self, scripts):
+        super().__init__(tok,scripts,262144)
+        self.passes=[]
+        self.closed=0
+    def generate(self,ids,max_new,sampling,cancel,**kw):
+        self.passes.append((ids,max_new,dict(sampling or {})))
+        try:
+            yield from super().generate(ids,max_new,sampling,cancel,**kw)
+        finally:
+            self.closed += 1
+
+def service(scripts):
+    engine=Replay(scripts)
+    svc=S.Service(engine,tok,template,cfg["model_name"])
+    svc.set_family("qwen4")
+    svc.reasoning_loop_recovery=cfg['reasoning_loop_recovery']
+    return svc
+
+def definition(name):
+    props={"path":{"type":"string"},"offset":{"type":"integer"},"text":{"type":"string"},"url":{"type":"string"}}
+    return {"type":"function","function":{"name":name,"description":"Mock, no execution","parameters":{"type":"object","properties":props}}}
+
+def call(name='write',**args):
+    args=args or {"path":"example.md","text":"hello"}
+    return "<tool_call>\n<function="+name+">\n"+"".join("<parameter="+k+">\n"+str(v)+"\n</parameter>\n" for k,v in args.items())+"</function>\n</tool_call>"
+
+def prior(name="write",args=None,count=1,result="success"):
+    turns=[]
+    for i in range(count):
+        cid="test_"+str(i)
+        fun={"name":name,"arguments":json.dumps(args or {"text":"hello","path":"example.md"})}
+        turns.extend([{"role":"assistant","tool_calls":[{"type":"function","id":cid,"function":fun}],"content":""},
+                      {"role":"tool","name":name,"tool_call_id":cid,"content":result}])
+    return turns
+
+def run(scripts,level="off",past=None,limit=20000,stream=False,budget=None,enabled=True,force=None,with_tools=True,*,opts=None,configure=None):
+    svc=service(scripts)
+    if not enabled: svc.qwen_guard_policy=None
+    request={"messages":[{"role":"user","content":"Offline test."}]+(past or []),
+             "reasoning_effort":level,"max_tokens":limit,"temperature":.6,"top_p":.95,"presence_penalty":0.0}
+    if with_tools:
+        request["tools"]=[definition(n) for n in ("write","read","browser")]
+    if budget is not None: request["reasoning_budget_tokens"]=budget
+    if opts: request.update(opts)
+    msgs,tools,kw=openai_to_messages(request)
+    kw.update(effort_kwargs(level))
+    cancel=threading.Event()
+    ids,thinking,maximum=svc.prepare(msgs,tools,kw,limit,force=force,req=request,cancel=cancel)
+    if configure: configure(svc,cancel,ids)
+    assert maximum==limit,maximum
+    assert thinking==(level!="off"),thinking
+    if stream:
+        result=list(S.openai_chunks(svc,request,ids,thinking,tools,maximum,cancel,force=force))
+        return svc,[x for x in result if x]
+    evs=list(svc.run(ids,thinking,tools,maximum,request,cancel,force=force,declared_only=True))
+    assert evs[-1][0]=="done"
+    done=evs[-1][1]
+    assert done['completion_tokens']<=limit
+    assert request['temperature']==.6 and request['top_p']==.95 and request['max_tokens']==limit
+    if budget: assert request['reasoning_budget_tokens']==budget
+    events=[x for k,x in evs if k=="event"]
+    return (svc, done, "".join(e.text for e in events if e.kind=="content"),
+            [e.call for e in events if e.kind=="tool_call"],events)
+
+LOOP="I will check the same thing and verify all of the details once again. "*345
+CJK="现在我马上开始整理这份报告，马上写入文件，请稍等片刻。"*180
+NUM=" ".join(f"On segment {i} I need to derive {i+1} and count {i+2} items before repeating {i+3}." for i in range(410))
+
+class Regression(unittest.TestCase):
+    def test_reason_twice(self):
+        svc,d,t,c,_=run([LOOP,LOOP,'Finished.'],level="xhigh",budget=12345)
+        self.assertEqual(d["reasoning_recoveries"],2)
+        self.assertEqual(d['loop_guard']['actions'],['lower_effort','end_thinking'])
+        self.assertIn('Finished.',t)
+        self.assertEqual(svc.engine.closed,3)
+        self.assertIn("Reasoning effort is set to low.",tok.decode(svc.engine.passes[1][0]))
+        self.assertIn("</think>",tok.decode(svc.engine.passes[2][0]))
+        self.assertEqual(svc.engine.passes[0][1],20000)
+        self.assertLess(svc.engine.passes[2][1],svc.engine.passes[1][1])
+
+    def test_high_then_healthy(self):
+        _,d,t,_,_=run([LOOP,"All set.</think>Ready."],level="high",with_tools=False)
+        self.assertEqual(d["reasoning_recoveries"],1)
+        self.assertIn("Ready.",t)
+
+    def test_body(self):
+        _,d,t,c,_=run(LOOP+call())
+        self.assertEqual(d["loop_guard"]["stop"],"content_repeat")
+        self.assertIn("Strata",t)
+        self.assertEqual(c,[])
+        self.assertEqual(d["finish"],"stop")
+
+    def test_duplicate_write(self):
+        _,d,t,c,e=run(call(),past=prior())
+        self.assertEqual(d["loop_guard"]["stop"],"duplicate_tool")
+        self.assertFalse(c)
+        self.assertFalse([x.kind for x in e if x.kind.startswith("tool")])
+
+
+    def test_number_substitution(self):
+        self.assertEqual(S.reasoning_repeat_coverage(NUM),0)
+        self.assertEqual(scores(NUM)[0],0)
+        _,d,t,_,_=run([NUM,"Done.</think>Good."],level="xhigh")
+        self.assertEqual(d["loop_guard"]["actions"],["lower_effort"])
+        self.assertGreaterEqual(d["loop_guard"]["numeric_max"],P.reasoning_numeric)
+        self.assertIn("Good.",t)
+
+    def test_cjk_and_off(self):
+        _,d,t,_,_=run(CJK,with_tools=False)
+        self.assertEqual(d["reasoning_recoveries"],0)
+        self.assertEqual(d["loop_guard"]["stop"],"content_repeat")
+        self.assertIn("已停止",t)
+
+    def test_numeric_body(self):
+        _,d,t,_,_=run(NUM)
+        self.assertEqual(d["loop_guard"]["stop"],"content_repeat")
+
+    def test_new_material_after_one_hit(self):
+        g=Guard(P,(),{})
+        g.content(LOOP[:1800],256)
+        self.assertEqual(g.confirm,1)
+        g.content(" ".join("Sample"+str(i)+"_"+chr(65+i%26) for i in range(130)),512)
+        self.assertEqual(g.confirm,0)
+        self.assertFalse(g.stop)
+
+    def test_multiple_scripts_recover_before_tool(self):
+        _,d,_,c,_=run([CJK,LOOP,call()],level="xhigh")
+        self.assertEqual(d["reasoning_recoveries"],2)
+        self.assertEqual([x.name for x in c],["write"])
+
+    def test_body_guard_after_reasoning_recovery(self):
+        _,d,t,c,_=run([LOOP,LOOP,LOOP],level="xhigh")
+        self.assertEqual(d["loop_guard"]["actions"],["lower_effort","end_thinking","content_repeat"])
+        self.assertIn("Strata",t)
+
+    def test_clean_xhigh(self):
+        v,d,t,c,_=run("Calculation.</think>42",level="xhigh",budget=1536,limit=4096)
+        self.assertEqual(len(v.engine.passes),1)
+        self.assertEqual(d["loop_guard"]["actions"],[])
+        self.assertEqual(t.strip(),"42")
+        self.assertEqual(v.engine.passes[0][1],4096)
+        self.assertEqual(v.engine.passes[0][2]["temperature"],.6)
+
+    def test_tiny_output_limit(self):
+        _,d,_,_,_=run(CJK,limit=64)
+        self.assertEqual(d["completion_tokens"],64)
+        self.assertEqual(d["finish"],"length")
+        self.assertFalse(d["loop_guard"]["actions"])
+
+    def test_normal_markup(self):
+        for script in ("~~~text\n"+LOOP+"\n~~~\n", "| Head | Name |\n|--|--|\n"+"| regular repeated cells in a table | same |\n"*200,
+                       "- This is the procedure for performing an audit of a data system.\n"*140,
+                       "    This sample is deliberately indented to form a block.\n"*140,
+                       "".join(str(i)+". Repeat this field heading in an enumerated report.\n" for i in range(200))):
+            with self.subTest(begin=script[:8]):
+                _,d,t,c,_=run(script+"End.")
+                self.assertFalse(d["loop_guard"]["actions"])
+                self.assertTrue(t.rstrip().endswith("End."))
+
+    def test_json_mode(self):
+        for kw in ({"grammar":"sample"},{"response_format":{"type":"json_schema"}},{"response_format":{"type":"json_object"}}):
+            g=Guard(P,(),kw)
+            g.content(LOOP,512)
+            g.content(LOOP,1024)
+            self.assertFalse(g.stop)
+            self.assertEqual(g.body_max,0)
+
+    def test_series_no_hit(self):
+        self.assertEqual(scores(" ".join(str(i) for i in range(6000))),(0.,0.))
+        self.assertEqual(scores(" ".join("No. "+str(i) for i in range(1200))),(0.,0.))
+
+    def test_repeated_call_with_new_turn(self):
+        _,d,_,c,_=run(call(),past=prior()+[{"role":"user","content":"Repeat the operation."}])
+        self.assertFalse(d["loop_guard"]["stop"])
+        self.assertEqual(len(c),1)
+
+    def test_repeated_read(self):
+        for repeats in (1,2):
+            _,d,t,c,_=run(call("read",path="example",offset=12),past=prior("read",{"offset":12,"path":"example"},repeats))
+            self.assertEqual(len(c),int(repeats==1))
+            self.assertEqual(bool(d["loop_guard"]["stop"]),repeats==2)
+
+    def test_write_errors(self):
+        for result in ("Error: unavailable","失败，暂时不可用",'{"ok":false}'):
+            for count in (1,2):
+                _,d,_,c,e=run(call(),past=prior(result=result,count=count))
+                self.assertEqual(len(c),int(count==1))
+                self.assertEqual(bool(d["loop_guard"]["stop"]),count==2)
+
+    def test_browser(self):
+        url="https://example.invalid/a"
+        _,d,_,c,e=run(call("browser",url=url),past=prior("browser",{"url":url},count=2))
+        self.assertFalse(c)
+        self.assertEqual(d["loop_guard"]["stop"],"duplicate_tool")
+
+    def test_history_window(self):
+        msgs=[{"role":"user","content":"test"}]+prior()
+        for i in range(P.recent_calls):
+            msgs.extend(prior("read",{"path":str(i)}))
+        rows=history(msgs,P.recent_calls)
+        self.assertEqual(len(rows),P.recent_calls)
+        self.assertTrue(all(k[0]=="read" for k,_ in rows))
+
+    def test_stream_block_no_arguments(self):
+        v,stream=run(call(),past=prior(),stream=True)
+        self.assertEqual(stream[-1]["choices"][0]["finish_reason"],"stop")
+        self.assertEqual(stream[-1]["strata_loop_guard"]["stop"],"duplicate_tool")
+        self.assertFalse(any("tool_calls" in x["choices"][0]["delta"] for x in stream))
+        self.assertTrue(any("Strata" in str(x["choices"]) for x in stream))
+        self.assertEqual(v.engine.closed,2)
+        self.assertEqual(stream[-1]["strata_loop_guard"]["tool_resume_outcome"],"blocked_again")
+        self.assertEqual(stream[-1]["strata_loop_guard"]["tool_resumes"],1)
+
+    def test_stream_changed_offset(self):
+        _,stream=run(call("read",path="X",offset=35),past=prior("read",{"path":"X","offset":12}),stream=True)
+        self.assertEqual(stream[-1]["choices"][0]["finish_reason"],"tool_calls")
+        parts=[y for x in stream for y in x["choices"][0]["delta"].get("tool_calls",[])]
+        args="".join(y["function"].get("arguments","") for y in parts)
+        self.assertEqual(json.loads(args),{"path":"X","offset":35})
+        self.assertEqual(sum(1 for y in parts if y.get("id")),1)
+
+    def test_same_batch(self):
+        v,d,t,c,e=run(call()+call())
+        self.assertEqual(d["loop_guard"]["actions"],["duplicate_tool"])
+        self.assertEqual(d["loop_guard"]["tool_resume_outcome"],"kept_tool")
+        self.assertEqual(d["loop_guard"]["stop"],"")
+        self.assertNotIn("Strata",t)
+        self.assertEqual(v.engine.closed,1)
+        self.assertEqual(len(c),1)
+        self.assertEqual([x.kind for x in e].count("tool_start"),1)
+
+    def test_multiple_different(self):
+        _,d,t,c,e=run(call()+call("write",path="example.md",text="another"))
+        self.assertFalse(d["loop_guard"]["stop"])
+        self.assertEqual([x.arguments['text'] for x in c],['hello','another'])
+
+    def test_disabled(self):
+        _,d,t,c,_=run(call(),past=prior(),enabled=False)
+        self.assertNotIn("loop_guard",d)
+        self.assertEqual(len(c),1)
+
+
+    def test_recovery_sampling_unchanged(self):
+        svc,d,t,_,_=run([LOOP,LOOP,'Done.'],level="xhigh",budget=12345)
+        self.assertEqual(len(svc.engine.passes),3)
+        for _,maximum,sample in svc.engine.passes:
+            self.assertEqual((sample["temperature"],sample["top_p"],sample["presence_penalty"]),(.6,.95,0.))
+            self.assertLessEqual(maximum,20000)
+        self.assertIn("Done.",t)
+
+    def test_no_stale_evidence(self):
+        # High initial repetition, then fresh material long enough to schedule another check.
+        import random
+        rng=random.Random(3019)
+        fresh=" ".join("".join(rng.choices("abcdefghijklmnopqrstuvwxyz",k=7)) for _ in range(530))
+        _,d,t,c,_=run([LOOP,fresh+"</think>Done."],level="xhigh")
+        self.assertEqual(d["loop_guard"]["actions"],["lower_effort"])
+        self.assertTrue(t.endswith("Done."))
+
+    def test_alternating_pages(self):
+        a,b="https://example.invalid/a","https://example.invalid/b"
+        previous=prior("browser",{"url":a})+prior("browser",{"url":b})+prior("browser",{"url":a})
+        _,d,_,c,e=run(call("browser",url=a),past=previous)
+        self.assertFalse(c)
+        self.assertEqual(d["loop_guard"]["stop"],"duplicate_tool")
+
+    def test_short_repeated_pledges(self):
+        import random
+        r=random.Random(129)
+        intro=" ".join("".join(r.choices("abcdefghijklm",k=4)) for _ in range(1750))
+        pledges=" ".join("I will write the report in full now. "+r.choice(("All right.","I am ready.","OK.","Here it is.")) for i in range(210))
+        _,d,t,c,e=run(intro+"\n"+pledges)
+        self.assertEqual(d["loop_guard"]["stop"],"content_repeat")
+        self.assertTrue(t.startswith(intro[:50]))
+
+def post_script(scripts, request, *, before=None):
+    import http.server, http.client
+    svc=service(scripts)
+    if before: before(svc)
+    # Ephemeral, loopback-only. No user files, no external tools or model weights.
+    with http.server.ThreadingHTTPServer(("127.0.0.1",0),S.make_handler(svc)) as httpd:
+        runner=threading.Thread(target=httpd.serve_forever,kwargs={"poll_interval":.02},daemon=True)
+        runner.start()
+        conn=http.client.HTTPConnection("127.0.0.1",httpd.server_port,timeout=6)
+        try:
+            r={"model":cfg["model_name"],"messages":[{"role":"user","content":"Offline unit test"}],
+               "max_tokens":8192,"reasoning_effort":"off","stream":False,**request}
+            conn.request("POST","/v1/chat/completions",json.dumps(r).encode(),{"Content-Type":"application/json"})
+            ans=conn.getresponse()
+            data=ans.read().decode("utf8")
+            assert ans.status==200,(ans.status,data[:260])
+            if r["stream"]:
+                evs=[s[5:].strip() for s in data.splitlines() if s.startswith("data:")]
+                assert evs.pop()=="[DONE]"
+                return svc,[json.loads(s) for s in evs]
+            return svc,json.loads(data)
+        finally:
+            conn.close()
+            httpd.shutdown()
+            runner.join(1)
+
+
+class LocalHTTP(unittest.TestCase):
+    def test_http_xhigh(self):
+        v,reply=post_script([LOOP,LOOP,"Result."],{"reasoning_effort":"xhigh","reasoning_budget_tokens":4096})
+        self.assertEqual(reply["choices"][0]["message"]["content"],"Result.")
+        self.assertEqual(v.engine.closed,3)
+        self.assertEqual(reply["choices"][0]["finish_reason"],"stop")
+
+    def test_http_sse_normalized_duplicates(self):
+        v,stream=post_script(call(),{"stream":True,"tools":[definition("write")],"stream_options":{"include_usage":True},
+                                    "messages":[{"role":"user","content":"Do one thing."}]+prior()})
+        choices=[x["choices"][0] for x in stream if x.get("choices")]
+        self.assertEqual(choices[-1]["finish_reason"],"stop")
+        self.assertFalse(any("tool_calls" in x["delta"] for x in choices))
+        self.assertIn("再次拦截","".join(x["delta"].get("content","") for x in choices))
+        self.assertEqual(v.engine.closed,2)
+        self.assertEqual(v.history[-1]["loop_guard"]["actions"],["duplicate_tool","resume_after_duplicate","duplicate_tool"])
+
+    def test_http_sse_body(self):
+        v,stream=post_script(LOOP+call(),{"stream":True,"tools":[definition("write")]})
+        self.assertEqual(stream[-1]["strata_loop_guard"]["stop"],"content_repeat")
+        self.assertEqual(stream[-1]["choices"][0]["finish_reason"],"stop")
+        self.assertFalse(any("tool_calls" in x["choices"][0]["delta"] for x in stream))
+
+    def test_http_partial_change_allowed(self):
+        v,reply=post_script(call("write",path="example.md",text="changed"),{"tools":[definition("write")],
+                              "messages":[{"role":"user","content":"Do one thing."}]+prior()})
+        msg=reply["choices"][0]
+        self.assertEqual(msg["finish_reason"],"tool_calls")
+        calls=msg["message"]["tool_calls"]
+        self.assertEqual(len(calls),1)
+        self.assertEqual(json.loads(calls[0]["function"]["arguments"])["text"],"changed")
+
+
+class ToolContinuation(unittest.TestCase):
+    def check_resumed(self,v,d):
+        stats=d['loop_guard']
+        self.assertEqual(stats['actions'][-2:],['duplicate_tool','resume_after_duplicate'])
+        self.assertEqual(stats['tool_resumes'],1)
+        self.assertFalse(stats['stop'])
+        self.assertEqual(len(v.history),1)
+        self.assertEqual(v.history[-1]['loop_guard'],stats)
+        self.assertEqual(v.history[-1]['output_tokens'],d['completion_tokens'])
+        self.assertEqual(v.engine.closed,len(v.engine.passes))
+        self.assertEqual(d['finish'],'stop')
+        self.assertEqual(v.status['queued'],0)
+        self.assertFalse(v.status['busy'])
+
+    def test_xhigh_answer_single_log_record(self):
+        v,d,t,c,e=run(['Compare.</think>'+call(),'Delivered.'],past=prior(result='existing result'),
+                        level='xhigh',budget=1536,limit=4096)
+        self.check_resumed(v,d)
+        self.assertEqual(t,'Delivered.')
+        self.assertFalse(c)
+        self.assertFalse([x for x in e if x.kind.startswith('tool')])
+        self.assertEqual(d['loop_guard']['tool_resume_outcome'],'answered')
+        self.assertEqual(v.engine.closed,2)
+        first,second=v.engine.passes
+        self.assertTrue(0 < second[1] < first[1])
+        self.assertEqual(second[0][:len(first[0])],first[0])
+        self.assertEqual(second[2]["temperature"],first[2]["temperature"])
+        self.assertEqual(second[2]["top_p"],first[2]["top_p"])
+        self.assertEqual(second[2]["presence_penalty"],first[2]["presence_penalty"])
+        prefix=tok.decode(second[0])
+        self.assertIn("existing result",prefix)
+        self.assertIn("<|im_start|>tool\nDuplicate call blocked",prefix)
+        self.assertTrue(prefix.endswith("<|im_start|>assistant\n<think></think>"))
+        self.assertNotIn('Duplicate call blocked',t)
+
+    def test_off_answer(self):
+        v,d,t,c,e=run([call(),'已用既有结果回答。'],past=prior())
+        self.check_resumed(v,d)
+        self.assertEqual(t,'已用既有结果回答。')
+        self.assertFalse(c)
+        self.assertEqual(d["reasoning_tokens"],0)
+
+    def test_recovery_then_tool_retry(self):
+        v,d,t,c,e=run([LOOP,LOOP,call(),'Answer.'],past=prior(),level='xhigh')
+        self.check_resumed(v,d)
+        self.assertEqual(d['reasoning_recoveries'],2)
+        self.assertEqual(d['loop_guard']['actions'][:2],['lower_effort','end_thinking'])
+        self.assertEqual(v.engine.closed,4)
+        self.assertEqual(t,'Answer.')
+
+    def test_early_duplicate_tail_not_executed(self):
+        v,d,t,c,e=run([call()+'\n'+call("read",path="discarded")+'\nNot for the client.','New result.'],past=prior())
+        self.check_resumed(v,d)
+        self.assertFalse(c)
+        self.assertEqual(t,'New result.')
+        self.assertNotIn('discarded',tok.decode(v.engine.passes[-1][0]))
+
+    def test_late_finalization(self):
+        for markup in (True,False):
+            for ending in (call(),call().removesuffix("</tool_call>")):
+                with self.subTest(markup=markup,ending=ending[-10:]):
+                    v,d,t,c,e=run(["Notes.</think>"+ending,"Recovered."],past=prior(),level="xhigh",
+                        configure=lambda service,cancel,ids:setattr(service,'tool_markup_retry',markup))
+                    self.check_resumed(v,d)
+                    self.assertEqual(t,"Recovered.")
+                    self.assertFalse(c)
+
+    def test_tool_held_in_reasoning(self):
+        v,d,t,c,e=run(["Plan.\n"+call(),"Recovered."],past=prior(),level="xhigh")
+        self.check_resumed(v,d)
+        self.assertEqual(t,'Recovered.')
+        self.assertFalse(c)
+
+    def test_new_allowed_action_and_match_candidate_stream(self):
+        p=prior("read",dict(path="x",offset=1))+prior()
+        v,stream=run([call(),call("read",path="x",offset=2)],past=p,stream=True)
+        self.assertEqual(stream[-1]["choices"][0]["finish_reason"],"tool_calls")
+        rows=[q for x in stream for q in x["choices"][0]["delta"].get("tool_calls",[])]
+        self.assertEqual([q["function"]["name"] for q in rows if q.get("id")],["read"])
+        self.assertEqual(json.loads("".join(q['function'].get('arguments','') for q in rows)),{"path":"x","offset":2})
+        self.assertEqual(stream[-1]['strata_loop_guard']['tool_resume_outcome'],'new_tool')
+        self.assertEqual(len({x['id'] for x in stream}),1)
+
+    def test_kept_call_does_not_break_agent(self):
+        v,stream=run(call()+call(),stream=True)
+        self.assertEqual(stream[-1]["choices"][0]["finish_reason"],"tool_calls")
+        self.assertEqual(v.engine.closed,1)
+        self.assertEqual(sum(bool(y.get('id')) for x in stream for y in x['choices'][0]['delta'].get('tool_calls',[])),1)
+        self.assertNotIn('已拦截',str(stream))
+        self.assertEqual(stream[-1]['strata_loop_guard']['tool_resumes'],0)
+
+    def test_different_arguments_same_blocked_tool_only_on_resume(self):
+        v,d,t,c,e=run([call(),call('write',path='new.md',text='no'),"Unexpected third pass"],past=prior())
+        self.assertEqual(d['loop_guard']['tool_resume_outcome'],'blocked_again')
+        self.assertFalse([x for x in e if x.kind.startswith('tool')])
+        self.assertFalse(c)
+        self.assertEqual(v.engine.closed,2)
+        self.assertIn("停止重试",t)
+        self.assertNotIn("new.md",t)
+
+    def test_second_duplicate_other_tool(self):
+        v,d,t,c,e=run([call(),call("read",path="a")],past=prior("read",{"path":"a"},2)+prior())
+        self.assertFalse(c)
+        self.assertEqual(v.engine.closed,2)
+        self.assertEqual(d["loop_guard"]["stop"],"duplicate_tool")
+
+    def test_guard_catches_loop_in_continuation(self):
+        v,d,t,c,e=run([call(),CJK],past=prior())
+        self.assertEqual(d["loop_guard"]["stop"],"content_repeat")
+        self.assertEqual(v.engine.closed,2)
+        self.assertFalse(c)
+        self.assertIn("正文持续重复",t)
+
+    def test_no_empty_stop(self):
+        v,d,t,c,e=run([call(),""],past=prior())
+        self.assertEqual(v.engine.closed,2)
+        self.assertIn('未生成正文',t)
+        self.assertEqual(d["loop_guard"]["stop"],'empty_resume')
+        self.assertEqual(v.history[-1]['loop_guard'],d['loop_guard'])
+
+    def test_config_opt_out(self):
+        import dataclasses
+        def off(svc,_,ids):
+            svc.qwen_guard_policy=dataclasses.replace(P,resume_after_duplicate=False)
+        v,d,t,c,e=run([call(),"Should not run."],past=prior(),configure=off)
+        self.assertEqual(v.engine.closed,1)
+        self.assertFalse(c)
+        self.assertEqual(d["loop_guard"]["tool_resumes"],0)
+
+    def test_respect_required_tool_choice(self):
+        for choice in ("required",{"type":"function","function":{"name":"write"}}):
+            v,d,t,c,e=run([call(),"Should not run."],past=prior(),opts={"tool_choice":choice})
+            self.assertEqual(v.engine.closed,1)
+            self.assertFalse(c)
+            self.assertEqual(d['loop_guard']['tool_resume_outcome'],'not_applicable')
+
+    def test_cap_and_ctx(self):
+        v,d,t,c,e=run([call(),LOOP],past=prior(),limit=100)
+        self.assertEqual(v.engine.closed,2)
+        self.assertEqual(d["completion_tokens"],100)
+        self.assertEqual(d["finish"],'length')
+        self.assertEqual(v.engine.passes[-1][1],100-len(v.engine.scripts[0]))
+        for extra in (0,90):
+            def constrained(svc,_,ids):
+                svc.engine.max_context=len(ids)+100+S.CTX_SLACK+extra
+            v,d,t,c,e=run([call(),LOOP],past=prior(),limit=100,configure=constrained)
+            self.assertLessEqual(d["completion_tokens"],100)
+            for prefix,limit,_ in v.engine.passes:
+                self.assertLessEqual(len(prefix)+limit,v.engine.max_context-S.CTX_SLACK)
+            if not extra:
+                self.assertEqual(v.engine.closed,1)
+                self.assertEqual(d['loop_guard']['tool_resume_outcome'],'no_room')
+
+    def test_no_output_headroom(self):
+        v,d,t,c,e=run([call(),"Unexpected."],past=prior(),limit=40)
+        self.assertFalse(c)
+        self.assertEqual(v.engine.closed,1)
+        self.assertEqual(d['loop_guard']['tool_resume_outcome'],'no_room')
+        self.assertIn('剩余',t)
+
+    def test_cancel_while_draining(self):
+        def cancel_on_close(svc,cancel,ids):
+            previous=svc.engine.generate
+            def generate(*args,**kwargs):
+                try:
+                    yield from previous(*args,**kwargs)
+                finally:
+                    cancel.set()
+            svc.engine.generate=generate
+        v,d,t,c,e=run([call(),"Must not appear"],past=prior(),configure=cancel_on_close)
+        self.assertEqual(v.engine.closed,1)
+        self.assertEqual(d["finish"],"cancel")
+        self.assertFalse(c)
+        self.assertFalse(t)
+
+
+class ToolContinuationHTTP(unittest.TestCase):
+    def test_long_xhigh_single_response_including_usage(self):
+        fn={"type":"function","function":{"name":"execute","description":"Offline mock",
+            "parameters":{"type":"object","properties":{"code":{"type":"string"}},"required":["code"]}}}
+        data={"stream":True,"stream_options":{"include_usage":True},"reasoning_effort":"xhigh",
+              "tools":[fn],"max_tokens":250,"messages":[{"role":"user","content":"Read the prior result."}]
+              + prior('execute',{'code':'probe()'},result=(" alpha"*131800)+" prior result")}
+        v,reply=post_script(["Notes</think>"+call('execute',code='probe()'), 'The prior result was used.'],data)
+        self.assertEqual(len(v.engine.passes),2)
+        self.assertGreaterEqual(len(v.engine.passes[0][0]),131800)
+        self.assertEqual(len(v.history),1)
+        self.assertEqual(len({x['id'] for x in reply}),1)
+        choices=[x["choices"][0] for x in reply if x.get("choices")]
+        self.assertEqual(sum(bool(x['delta'].get('role')) for x in choices),1)
+        self.assertEqual([i for i,x in enumerate(choices) if x.get("finish_reason")],[len(choices)-1])
+        self.assertEqual(choices[-1]["finish_reason"],"stop")
+        self.assertEqual(''.join(c['delta'].get('content','') for c in choices),'The prior result was used.')
+        self.assertFalse(any('tool_calls' in c['delta'] for c in choices))
+        self.assertEqual(reply[-2]['strata_loop_guard'],v.history[-1]['loop_guard'])
+        self.assertEqual(reply[-2]['strata_loop_guard']['tool_resume_outcome'],'answered')
+        self.assertEqual(reply[-1]['usage']['prompt_tokens'],len(v.engine.passes[0][0]))
+        self.assertLessEqual(reply[-1]['usage']['completion_tokens'],250)
+
+    def test_new_allowed_call_streaming(self):
+        v,reply=post_script([call(),call('read',path="y")],{'stream':True,
+            'tools':[definition('write'),definition('read')],'tool_choice':'auto',
+            'messages':[{'role':'user','content':'Test.'}]+prior()})
+        choices=[x['choices'][0] for x in reply if x.get('choices')]
+        self.assertEqual([c["finish_reason"] for c in choices if c.get("finish_reason")],['tool_calls'])
+        parts=[p for c in choices for p in c["delta"].get("tool_calls",[])]
+        self.assertEqual([p["function"]["name"] for p in parts if p.get("id")],["read"])
+        self.assertEqual(json.loads(''.join(p["function"].get("arguments","") for p in parts)),{"path":"y"})
+        self.assertEqual(v.history[-1]['loop_guard']["tool_resume_outcome"],"new_tool")
+
+    def test_client_stop_never_appends_notice(self):
+        for prefix in ('','ok '):
+            with self.subTest(prefix=prefix):
+                v,reply=post_script([call(),prefix+'#DONE more'],{'stream':True,
+                    'tools':[definition('write')],'messages':[{'role':'user','content':'Test.'}]+prior(),
+                    'stop':['#DONE']})
+                choices=[x['choices'][0] for x in reply if x.get('choices')]
+                self.assertEqual(''.join(c['delta'].get('content','') for c in choices),prefix)
+                self.assertEqual(v.history[-1]['loop_guard']['tool_resume_outcome'],'client_stop')
+                self.assertEqual(v.history[-1]['loop_guard']['stop'],'')
+                self.assertEqual(v.engine.closed,2)
+
+    def test_nonstream_text(self):
+        v,reply=post_script([call(),'From prior result.'],{'tools':[definition('write')],
+                            'messages':[{'role':'user','content':'Test.'}]+prior()})
+        self.assertEqual(len(reply["choices"]),1)
+        item=reply['choices'][0]
+        self.assertEqual(item['message']['content'],'From prior result.')
+        self.assertFalse(item['message'].get('tool_calls'))
+        self.assertEqual(item['finish_reason'],'stop')
+        self.assertEqual(v.history[-1]['loop_guard']['tool_resumes'],1)
+
+
+class FileRecheck(unittest.TestCase):
+    path=r"X:\Test Folder\文档.md"
+    line_count={'command':'(Get-Content "'+path+'").Count'}
+    def req(self, name, args, cid, result):
+        rows=prior(name,args,result=result)
+        rows[0]['tool_calls'][0]['id']=cid
+        rows[1]['tool_call_id']=cid
+        return rows
+
+    def past(self,command=None,changed=None,result='Edited 文档.md (1 replacement)'):
+        return (self.req('shell',command or self.line_count,'op_1','2467\r\n')
+                + self.req('edit',{'path':changed or self.path,'oldString':'a','newString':'a\nb'},'op_2',result))
+
+    def emit(self,past,cmd=None):
+        opts={'tools':[definition('shell'),definition('edit')]}
+        script=call('shell',**(cmd or self.line_count))
+        return run(['Check line count.</think>'+script,script],past=past,level='xhigh',opts=opts)
+
+    def test_opencode_count_edit_count(self):
+        v,d,t,c,e=self.emit(self.past())
+        self.assertEqual([x.arguments for x in c],[self.line_count])
+        self.assertEqual([x.kind for x in e].count('tool_start'),1)
+        self.assertEqual(v.engine.closed,1)
+        self.assertEqual(d['loop_guard']['actions'],['file_recheck'])
+        self.assertEqual(d['loop_guard']['tool_resumes'],0)
+        self.assertFalse(d['loop_guard']['stop'])
+        self.assertNotIn('Strata',t)
+
+    def test_same_count_no_edit_blocks(self):
+        for rows in (self.past()[:2],self.past(changed=r'X:\Other\文档.md'),
+                     self.past(result='Error: cannot edit'),self.past(result='Permission denied'),
+                     self.past(result='Edited 文档.md (0 replacements)'), self.past()[:-1]):
+            with self.subTest(steps=len(rows)):
+                v,d,t,c,e=self.emit(rows)
+                self.assertFalse(c)
+                self.assertFalse(any(x.kind.startswith('tool') for x in e))
+                self.assertEqual(d['loop_guard']['tool_resume_outcome'],'blocked_again')
+                self.assertEqual(v.engine.closed,2)
+
+    def test_only_once_per_change(self):
+        rows=self.past()+self.req('shell',self.line_count,'op_3','3223\r\n')
+        v,d,t,c,e=self.emit(rows)
+        self.assertFalse(c)
+        self.assertEqual(d['loop_guard']['tool_resume_outcome'],'blocked_again')
+        rows+=self.req('edit',dict(path=self.path,oldString='b',newString='c'),'op_4','Edited 文档.md (1 replacement)')
+        self.assertEqual(len(self.emit(rows)[3]),1)
+
+    def test_repeated_edit_not_released(self):
+        orig=dict(path=self.path,oldString='a',newString='a\nb')
+        v,d,t,c,e=run([call('edit',**orig),'Done.'],past=self.past(),opts={'tools':[definition('edit')]})
+        self.assertFalse(c)
+        self.assertEqual(d['loop_guard']['actions'],['duplicate_tool','resume_after_duplicate'])
+        self.assertEqual(t,'Done.')
+
+    def test_sse_recheck_preserves_arguments(self):
+        fn=definition('shell')
+        fn['function']['parameters']['properties']={'command':{'type':'string'}}
+        v,reply=post_script(['Count.</think>'+call('shell',**self.line_count),'Never emitted.'],
+            {'stream':True,'reasoning_effort':'xhigh','tools':[fn,definition('edit')],'tool_choice':'auto',
+             'messages':[{'role':'user','content':'Review file.'}]+self.past()})
+        choices=[x['choices'][0] for x in reply if x.get('choices')]
+        self.assertEqual([x['finish_reason'] for x in choices if x.get('finish_reason')],['tool_calls'])
+        parts=[p for c in choices for p in c["delta"].get("tool_calls",[])]
+        self.assertEqual([p['function']['name'] for p in parts if p.get("id")],['shell'])
+        self.assertEqual(json.loads(''.join(p["function"].get("arguments","") for p in parts)),self.line_count)
+        self.assertEqual(v.history[-1]['loop_guard']['actions'],['file_recheck'])
+        self.assertEqual(v.engine.closed,1)
+
+
+    def test_mixed_or_dynamic_commands_never_expire(self):
+        for cmd in (self.line_count['command']+"; Write-Output 0",
+                    self.line_count['command']+" | Out-String", "Get-Content '$env:TEMP'",
+                    '(Get-Content "$env:TEMP\\文档.md").Count',
+                    '(Get-Content "X:\\*\\文档.md").Count',
+                    "(Get-Content 'X:\\a\\..\\文档.md').Count",
+                    '(Get-Content "X:\\x$(Get-Date)\\文档.md").Count',
+                    '(Get-Content "X:\\x\\文档.md").Count\nWrite-Output 1',
+                    'Write-Output "done"'):
+            with self.subTest(cmd=cmd):
+                args={"command":cmd}
+                self.assertIsNone(L._check_path(L.key_for('shell',args)))
+                self.assertFalse(self.emit(self.past(command=args),args)[3])
+
+    def test_windows_literal_paths(self):
+        for path in (r'x:/test folder/文档.md',self.path):
+            cmd={'command':"@(Get-Content -LiteralPath '"+path+"').Length"}
+            self.assertEqual(len(self.emit(self.past(command=cmd),cmd)[3]),1)
+
+    def test_unconfirmed_or_no_op_change(self):
+        for case in ('same_value','explicit_error','different_id','batch','no_result','unrelated'):
+            rows=self.past()
+            with self.subTest(case=case):
+                if case=='same_value':
+                    rows[2]['tool_calls'][0]['function']['arguments']=json.dumps(dict(path=self.path,oldString="x",newString="x"))
+                elif case=='explicit_error':
+                    rows[-1]['is_error']=True
+                elif case=='different_id':
+                    rows[-1]['tool_call_id']='unknown'
+                elif case=='batch':
+                    rows[0]['tool_calls']+=rows[2]['tool_calls']
+                    rows=rows[:2]+rows[-1:]
+                elif case=='no_result':
+                    rows=rows[:3]
+                elif case=='unrelated':
+                    rows[2]['tool_calls'][0]['function']['name']='other_tool'
+                matched=history([{'role':'user','content':'X'}]+rows,P.recent_calls)
+                self.assertNotIn('stale',[s for k,s in matched])
+
+    def test_normalized_ambiguous_batch(self):
+        rows=self.past()
+        rows[2]['tool_calls'].append(self.req('edit',{'path':r'X:\other.md'},'op_3','ok')[0]['tool_calls'][0])
+        msgs,_,_=openai_to_messages({'messages':[{'role':'user','content':'Test.'}]+rows})
+        self.assertNotIn('stale',[s for k,s in history(msgs,P.recent_calls)])
+
+    def test_builtin_read_refresh_only_for_same_path(self):
+        args={'filePath':self.path,'offset':10,'limit':5}
+        for path,expected in ((self.path,1),(r'X:\Other\文档.md',0)):
+            past=self.req('read',args,'r1','A')+self.req('read',args,'r2','A')
+            past+=self.req('write',dict(filePath=path,content='new'),'w','File written successfully.')
+            v,d,t,c,e=run([call('read',**args),'Stop.'],past=past)
+            self.assertEqual(len(c),expected)
+            self.assertEqual('file_recheck' in d['loop_guard']['actions'],bool(expected))
+
+    def test_dedup_in_same_reply_after_edit(self):
+        cmd=call('shell',**self.line_count)
+        v,d,t,c,e=run([cmd+cmd,'Unused.'],past=self.past(),opts={'tools':[definition('shell'),definition('edit')]})
+        self.assertEqual(len(c),1)
+        self.assertEqual(d['loop_guard']['actions'],['file_recheck','duplicate_tool'])
+        self.assertEqual(d['loop_guard']['tool_resume_outcome'],'kept_tool')
+        self.assertEqual(v.engine.closed,1)
+
+    def test_recheck_during_retry_is_limited_to_stale_read(self):
+        other={'command':'Write-Output "hello"'}
+        past=self.req('shell',other,'op_0','ok')+self.past()
+        for candidate,allow in ((self.line_count,True),(other,False),({'command':'Write-Output 123'},False)):
+            v,d,t,c,e=run([call('shell',**other),call('shell',**candidate)],past=past,opts={'tools':[definition('shell'),definition('edit')]})
+            self.assertEqual(len(c),int(allow))
+            self.assertEqual(d['loop_guard']['tool_resume_outcome'],'new_tool' if allow else 'blocked_again')
+            self.assertEqual(v.engine.closed,2)
+
+    def test_near_250k_sse_count(self):
+        data={'messages':[{'role':'user','content':'Review file.'+' alpha'*249250}]+self.past(),
+              'stream':True,'stream_options':{'include_usage':True},'tools':[definition('shell'),definition('edit')],
+              'max_tokens':512,'reasoning_effort':'xhigh'}
+        v,reply=post_script(['Count.</think>'+call('shell',**self.line_count),'Unused.'],data)
+        self.assertGreater(reply[-1]['usage']['prompt_tokens'],249250)
+        self.assertEqual(len({row['id'] for row in reply}),1)
+        self.assertEqual(v.engine.closed,1)
+        choices=[x['choices'][0] for x in reply if x.get('choices')]
+        self.assertEqual([x['finish_reason'] for x in choices if x.get('finish_reason')],['tool_calls'])
+        self.assertEqual(v.history[-1]['loop_guard']['actions'],['file_recheck'])
+
+
+class FullReview(unittest.TestCase):
+    a=call('read',path='A.md')
+    b=call('read',path='B.md')
+    c=call('read',path='C.md')
+    def row(self,n,args,id,text='ok'):
+        rows=prior(n,args,result=text)
+        rows[0]['tool_calls'][0]['id']=rows[1]['tool_call_id']=str(id)
+        return rows
+
+    def repeats(self):
+        return self.row('read',{'path':'A.md'},'r1')+self.row('read',{'path':'A.md'},'r2')
+
+    def assert_tools(self,stream,want):
+        choices=[x['choices'][0] for x in stream if x.get('choices')]
+        self.assertEqual([x['finish_reason'] for x in choices if x.get('finish_reason')],['tool_calls'])
+        self.assertEqual(len({x['id'] for x in stream}),1)
+        parts=[p for c in choices for p in c['delta'].get('tool_calls',[])]
+        starts=[p for p in parts if p.get('id')]
+        self.assertEqual([p['index'] for p in starts],list(range(len(want))))
+        self.assertEqual(len({p['id'] for p in starts}),len(want))
+        self.assertEqual({p['index'] for p in parts},set(range(len(want))))
+        for j,(name,args) in enumerate(want):
+            self.assertEqual(starts[j]['function']['name'],name)
+            got=json.loads(''.join(p['function'].get('arguments','') for p in parts if p['index']==j))
+            self.assertEqual(got,args)
+        self.assertFalse(any('Strata' in c['delta'].get('content','') for c in choices))
+
+    def test_retry_different_read_target(self):
+        for call2,args in [(self.b,{'path':'B.md'}),(call('read',path='A.md',offset=55),{'path':'A.md','offset':55})]:
+            for level in ('off','xhigh'):
+                with self.subTest(level=level,args=args):
+                    v,ev=run([('Notes</think>' if level!='off' else '')+self.a,call2],past=self.repeats(),level=level,stream=True)
+                    self.assert_tools(ev,[('read',args)])
+                    self.assertEqual(v.history[-1]['loop_guard']['tool_resume_outcome'],'new_tool')
+                    self.assertEqual(v.engine.closed,2)
+
+    def test_batch_prior_duplicate_has_valid_tail(self):
+        for script,want in ((self.a+self.b,'B'),(self.a+'\n'+self.b+'\n'+self.c,'BC'),
+                            (self.b+self.a+self.c,'BC'),(self.b+self.c+self.a,'BC'),
+                            (self.a+self.a+self.b,'B')):
+            with self.subTest(want=want):
+                v,ev=run([script,'Unexpected.'],past=self.repeats(),stream=True)
+                self.assert_tools(ev,[('read',{'path':f'{name}.md'}) for name in want])
+                self.assertEqual(v.engine.closed,1)
+                self.assertEqual(v.history[-1]['loop_guard']['tool_resume_outcome'],'kept_tool')
+
+    def test_duplicate_within_batch_preserves_independent_reads(self):
+        v,ev=run(self.a+self.a+self.b,stream=True)
+        self.assert_tools(ev,[('read',{'path':'A.md'}),('read',{'path':'B.md'})])
+
+    def test_batch_duplicate_must_not_leak_following_mutation(self):
+        for rest in (call(),call('browser',url='x',action='send'),call('read',path='y',action='move')):
+            with self.subTest(rest=rest[:35]):
+                v,d,t,c,e=run([self.a+rest,'Done.'],past=self.repeats())
+                self.assertFalse(c)
+                self.assertFalse(any(x.kind.startswith('tool') for x in e))
+                self.assertEqual(t,'Done.')
+                self.assertEqual(v.engine.closed,2)
+
+    def test_duplicate_followed_by_read_parallel_disabled(self):
+        v,d,t,c,e=run([self.a+self.b,'Answer.'],past=self.repeats(),opts={'parallel_tool_calls':False})
+        self.assertFalse(c)
+        self.assertEqual(t,'Answer.')
+
+    def test_same_name_retry_only_if_distinct_read(self):
+        for second in (self.a,call('read',path='A.md',limit=44),
+                       call('read',path='A.md',action='write'),
+                       call('read',path='A.md',command='test')):
+            with self.subTest(example=second[:39]):
+                v,d,t,c,e=run([self.a,second],past=self.repeats())
+                self.assertFalse(c)
+                self.assertEqual(v.engine.closed,2)
+                self.assertEqual(d['loop_guard']['tool_resume_outcome'],'blocked_again')
+
+    def test_no_duplicate_write_after_unrelated_reads(self):
+        past=prior()+sum((self.row('read',{'path':str(i)},'r'+str(i)) for i in range(P.recent_calls+2)),[])
+        v,d,t,c,e=run([call(),'Done.'],past=past)
+        self.assertFalse(c)
+        self.assertEqual(d['loop_guard']['actions'],['duplicate_tool','resume_after_duplicate'])
+        self.assertEqual(t,'Done.')
+
+    def test_error_flag_survives_conversion(self):
+        past=self.row('write',{'path':'example.md','text':'hello'},'w','not performed')
+        past[1]['is_error']=True
+        v,d,t,c,e=run([call(),'Done.'],past=past)
+        self.assertEqual(len(c),1)
+        self.assertFalse(d['loop_guard']['actions'])
+
+    def test_lost_id_does_not_authorize_wrong_recheck(self):
+        f=FileRecheck()
+        rows=f.past()
+        rows[-1]['tool_call_id']='not_the_edit'
+        v,d,t,c,e=f.emit(rows)
+        self.assertFalse(c)
+
+    def test_structured_guard_never_inserts_plain_notice(self):
+        v,d,t,c,e=run([self.a,'Unexpected.'],past=self.repeats(),opts={'response_format':{'type':'json_object'}})
+        self.assertFalse(c)
+        self.assertEqual(v.engine.closed,1)
+        self.assertIsInstance(json.loads(t),dict)
+
+
+    def test_all_120_read_batches(self):
+        import itertools
+        table={'A':self.a,'B':self.b,'C':self.c}
+        for size in range(1,5):
+            for row in itertools.product('ABC',repeat=size):
+                with self.subTest(row=row),contextlib.redirect_stdout(io.StringIO()):
+                    script=''.join(table[k] for k in row)
+                    want=[('read',{'path':x+'.md'}) for x in dict.fromkeys(row) if x!='A']
+                    v,ev=run([script,'Reply.'],past=self.repeats(),stream=True)
+                    if want:
+                        self.assert_tools(ev,want)
+                        self.assertEqual(v.engine.closed,1)
+                    else:
+                        self.assertFalse(any(x['choices'][0]['delta'].get('tool_calls') for x in ev))
+                        self.assertEqual(ev[-1]['choices'][0]['finish_reason'],'stop')
+                        self.assertEqual(v.engine.closed,2)
+
+    def test_same_read_different_spelling_still_blocked(self):
+        for alternate in [call("read",path=".\\a.md",offset=1),call("read_file",path="a.md")]:
+            v,d,t,c,e=run([self.a,alternate],past=self.repeats(),opts={'tools':[definition('read'),definition('read_file')]})
+            self.assertFalse(c)
+            self.assertEqual(d['loop_guard']['tool_resume_outcome'],'blocked_again')
+
+    def test_distinct_page_retry_and_tracking_suffix(self):
+        url='https://example.invalid/one'
+        current=call('webfetch',url=url,format='text')
+        old=prior('webfetch',{'url':url,'format':'text'},2)
+        for dest,allow in [(url,False),(url+'#part',False),(url+'?track=1',False),('https://example.invalid/two',True)]:
+            with self.subTest(dest=dest):
+                second=call('webfetch',url=dest,format='text')
+                v,d,t,c,e=run([current,second],past=old,opts={'tools':[definition('webfetch')]})
+                self.assertEqual(len(c),int(allow))
+                self.assertEqual(v.engine.closed,2)
+
+    def test_different_web_action_not_read(self):
+        for op in ('browser','webfetch','shell'):
+            key=L.key_for(op,{'url':'https://example.invalid/a','method':'POST','action':'send'})
+            self.assertIsNone(L._read_position(key))
+
+    def test_long_unbroken_line_late_repeat(self):
+        import random
+        r=random.Random(664)
+        seed=' '.join(''.join(r.choices('abcdefghijklmn',k=8)) for i in range(4480))
+        v,d,t,c,e=run(seed+' '+LOOP,limit=50000)
+        self.assertGreater(len(seed),32768)
+        self.assertTrue(t.startswith(seed))
+        self.assertEqual(d['loop_guard']['stop'],'content_repeat')
+        self.assertLess(d['completion_tokens'],23000)
+        self.assertEqual(v.engine.closed,1)
+
+    def test_long_allowed_code_and_list(self):
+        for prefix in ('~~~code\n','- ','    ','| col | word | '):
+            guard=Guard(P,(),{})
+            for i in range(1,55):
+                guard.content((prefix if i==1 else '')+'A legitimate repeated code fragment. '*54,i*256)
+            self.assertFalse(guard.stop,prefix)
+
+    def test_preview_limit_never_leaks_truncated_arguments(self):
+        for cap in (29,34,41):
+            v,d,t,c,events=run([self.a+self.b,'Answer.'],past=self.repeats(),limit=cap)
+            self.assertFalse(any(e.kind.startswith("tool") for e in events))
+            self.assertLessEqual(d['completion_tokens'],cap)
+            self.assertLessEqual(v.engine.closed,2)
+
+    def test_bound_lookahead_and_discard_prompt(self):
+        later=call("read",path="discard-marker-"+('Ab word '*1200))
+        v,d,t,c,e=run([self.a+later,'Done.'],past=self.repeats(),limit=2048)
+        self.assertFalse(c)
+        self.assertFalse(any(x.kind.startswith('tool') for x in e))
+        self.assertEqual(v.engine.closed,2)
+        self.assertEqual(t,'Done.')
+        self.assertNotIn('discard-marker',tok.decode(v.engine.passes[-1][0]))
+        self.assertLessEqual(d['completion_tokens'],600)
+
+    def test_repeated_calls_do_not_cross_users(self):
+        past=self.repeats()+[{'role':'user','content':'New turn'}]
+        v,ev=run([self.a,'Unused.'],past=past,stream=True)
+        self.assert_tools(ev,[('read',{'path':'A.md'})])
+        self.assertEqual(v.engine.closed,1)
+
+    def test_later_write_does_not_forgive_prior_write(self):
+        old=prior()+self.row('write',{'path':'different','text':'different'},'zz')
+        v,d,t,c,e=run([call(),'Done.'],past=old)
+        self.assertFalse(c)
+        self.assertEqual(d['loop_guard']['block_reasons'],['completed_or_pending'])
+
+    def test_out_of_order_parallel_results(self):
+        f=FileRecheck()
+        rows=f.past()
+        extra=self.row('read',{'path':'other'},'op_3')
+        rows[2]['tool_calls']+=extra[0]['tool_calls']
+        rows.insert(3,extra[1])
+        v,d,t,c,e=f.emit(rows)
+        self.assertEqual(len(c),1)
+        self.assertEqual(d['loop_guard']['actions'],['file_recheck'])
+        rows[3]['content'],rows[4]['content']=rows[4]['content'],'Error: failed'
+        self.assertFalse(f.emit(rows)[3])
+
+    def test_parallel_batch_cancel(self):
+        def setup(v,cancel,ids):
+            original=v.engine.generate
+            def generate(*a,**kw):
+                for i,token in enumerate(original(*a,**kw)):
+                    if i==31:
+                        cancel.set()
+                    yield token
+            v.engine.generate=generate
+        v,d,t,c,e=run([self.a+self.b,'Never.'],past=self.repeats(),configure=setup)
+        self.assertEqual(v.engine.closed,1)
+        self.assertFalse(c)
+        self.assertEqual(d['finish'],'cancel')
+        self.assertNotIn('Strata',t)
+        self.assertEqual(v.status['queued'],0)
+        self.assertFalse(v.status['busy'])
+
+    def test_near_limit_fit_and_overflow(self):
+        req={'reasoning_effort':'xhigh','tools':[definition('read')],'stream':True,'stream_options':{'include_usage':True},
+             'max_tokens':262136,'messages':[{'role':'user','content':'Fill.'+' alpha'*259500}]+self.repeats()}
+        v,ev=post_script(['Check.</think>'+self.a,self.b],req)
+        self.assert_tools(ev,[('read',{'path':'B.md'})])
+        for ids,limit,s in v.engine.passes:
+            self.assertLessEqual(len(ids)+limit,262144-S.CTX_SLACK)
+        self.assertGreaterEqual(ev[-1]['usage']['prompt_tokens'],259500)
+        req['messages'][0]['content']='Fill.'+' alpha'*261550
+        with self.assertRaisesRegex(AssertionError,'400.+exceeds the context window'):
+            post_script(['Unused.'],req)
+
+    def test_two_real_http_requests_no_guard_leak(self):
+        import http.server, http.client
+        svc=service([self.a,'Answer.',self.a])
+        with http.server.ThreadingHTTPServer(("127.0.0.1",0),S.make_handler(svc)) as server:
+            th=threading.Thread(target=server.serve_forever,kwargs={'poll_interval':.02},daemon=True)
+            th.start()
+            try:
+                for index,expected in enumerate(['stop','tool_calls']):
+                    req={'model':cfg['model_name'],'messages':[{'role':'user','content':'User '+str(index)}]+(self.repeats() if not index else []),
+                         'reasoning_effort':'off','tools':[definition('read')],'stream':False,'max_tokens':200}
+                    conn=http.client.HTTPConnection("127.0.0.1",server.server_port,timeout=5)
+                    try:
+                        conn.request('POST','/v1/chat/completions',json.dumps(req),{'Content-Type':'application/json'})
+                        res=conn.getresponse()
+                        reply=json.loads(res.read())
+                        self.assertEqual(res.status,200)
+                        self.assertEqual(reply['choices'][0]['finish_reason'],expected)
+                    finally:
+                        conn.close()
+                self.assertEqual(len(svc.history),2)
+                self.assertEqual(svc.engine.closed,3)
+                self.assertEqual(svc.status['queued'],0)
+                self.assertFalse(svc.status['busy'])
+            finally:
+                server.shutdown()
+                th.join(1)
+
+if __name__=='__main__':unittest.main(verbosity=2)

@@ -1,0 +1,9 @@
+__pycache__/
+*.py[cod]
+.venv/
+*.log
+*.jsonl
+.env
+.env.*
+*.before-loop-guard-v4
+*.loop-guard-v4.pending
