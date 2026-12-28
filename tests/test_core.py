@@ -25,7 +25,7 @@ def turn(name, args, result, cid):
 
 class CoreTests(unittest.TestCase):
     def test_policy(self):
-        self.assertEqual(POLICY.info()["version"], 4)
+        self.assertEqual(POLICY.info()["version"], 5)
         self.assertTrue(POLICY.enabled and POLICY.resume_after_duplicate)
 
     def test_invalid_limits(self):
@@ -74,6 +74,38 @@ class CoreTests(unittest.TestCase):
         rows = [{"role": "user"}] + turn("read", args, "OK", "A")
         rows += turn("edit", args, "Error: no changes", "B")
         self.assertEqual([s for _, s in guard.history(rows, 8)], ["ok", "error"])
+
+    def test_matching_glob_only(self):
+        args = {"path": r"X:\fixture", "pattern": "input*.txt"}
+        for name, status in (("input2.txt", "stale"), ("other.txt", "ok"),
+                             (r"sub\input2.txt", "ok")):
+            with self.subTest(name=name):
+                rows = [{"role": "user"}] + turn("glob", args, "OK", "A")
+                rows += turn("write", {"path": "X:\\fixture\\" + name},
+                             "Created file successfully: " + name, "B")
+                self.assertEqual(guard.history(rows, 8)[0][1], status)
+
+    def test_explicit_file_read_after_write(self):
+        args = {"command": r"Get-Content -Raw 'X:\fixture\input.txt'"}
+        rows = [{"role": "user"}] + turn("shell", args, "v1", "A")
+        rows += turn("edit", {"path": r"X:\fixture\input.txt"}, "Edited input.txt", "B")
+        rows += turn("shell", args, "v2", "C")
+        self.assertEqual([s for _, s in guard.history(rows, 8)], ["stale", "ok", "ok"])
+
+    def test_untrusted_shell_actions_remain_protected(self):
+        for cmd in (r"Get-Content 'X:\fixture\input.txt'; Write-Output 0",
+                    r"Remove-Item 'X:\fixture\input.txt'", r"Get-Content '$env:INPUT'"):
+            with self.subTest(command=cmd):
+                rows = [{"role": "user"}] + turn("shell", {"command": cmd}, "OK", "A")
+                rows += turn("edit", {"path": r"X:\fixture\input.txt"}, "Edited input.txt", "B")
+                self.assertEqual(guard.history(rows, 8)[0][1], "ok")
+
+    def test_ambiguous_results_cannot_unlock_rebuilds(self):
+        args = {"command": r"Get-ChildItem 'X:\fixture\*.txt' | Sort-Object Name"}
+        rows = [{"role": "user"}] + turn("powershell", args, "OK", "A")
+        rows += turn("edit", {"path": r"X:\fixture\a.txt"}, "Edited a.txt", "B")
+        rows[-1]["tool_call_id"] = "not-B"
+        self.assertEqual([s for _, s in guard.history(rows, 8)], ["ok", None])
 
     def test_new_read_offset(self):
         pos = lambda args: guard._read_position(guard.key_for("read", args))
@@ -130,6 +162,16 @@ class InstallerTests(unittest.TestCase):
         data = (install.HERE / "server.patch").read_text(encoding="utf-8").splitlines()
         self.assertEqual(data[:2], install.HEADERS)
         self.assertEqual(sum(bool(install.HUNK.fullmatch(line)) for line in data), 19)
+
+    def test_matching_legacy_hook(self):
+        lines = (install.HERE / "server.patch").read_text(encoding="utf-8").splitlines()
+        additions = "\n".join(line[1:] for line in lines[2:] if line.startswith("+")).encode()
+        self.assertIn(b"from serve.strata_loop_guard_v5 import Policy", additions)
+        old = install.legacy_hook(additions)
+        self.assertIn(b"from serve.strata_loop_guard import Policy", old)
+        self.assertNotIn(b"strata_loop_guard_v5", old)
+        with self.assertRaisesRegex(ValueError, "layout"):
+            install.legacy_hook(additions + additions)
 
 
 if __name__ == "__main__":

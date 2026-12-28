@@ -19,16 +19,16 @@ control = args.control.resolve(strict=True)
 tp = args.tokenizer.resolve(strict=True)
 sys.path[:0] = [str(control), str(control / "tools")]
 
-from serve import server as S, strata_loop_guard as L
-from serve.strata_loop_guard import Policy, scores, history, Guard
+from serve import server as S, strata_loop_guard_v5 as L
+from serve.strata_loop_guard_v5 import Policy, scores, history, Guard
 from serve.frontend import ChatTemplate, openai_to_messages
 from serve.qwen4_dialect import effort_kwargs
 import strata_tokenizer as ST
 
 assert pathlib.Path(S.__file__).resolve() == control / "serve" / "server.py"
-assert pathlib.Path(L.__file__).resolve() == control / "serve" / "strata_loop_guard.py"
+assert pathlib.Path(L.__file__).resolve() == control / "serve" / "strata_loop_guard_v5.py"
 P = S.Service.qwen_guard_policy
-assert isinstance(P, Policy) and P.info()["version"] == 4
+assert isinstance(P, Policy) and P.info()["version"] == 5
 cfg = {"model_name": "qwen4-local-test", "reasoning_loop_recovery": "recover"}
 vocab=json.loads((tp/'vocab.json').read_text('utf-8'))
 tokens=[None]*len(vocab)
@@ -1016,5 +1016,262 @@ class FullReview(unittest.TestCase):
             finally:
                 server.shutdown()
                 th.join(1)
+
+
+# Scripted file dependencies. No command strings are executed.
+PART = r"X:\fixture\chapters\chunk20b.md"
+GLOB = r"X:\fixture\chapters\chunk*.md"
+OUTPUT = r"X:\fixture\final.md"
+MERGE = (r"""$parts = Get-ChildItem 'X:\fixture\chapters\chunk*.md' | Sort-Object Name; """
+         r"""$out = 'X:\fixture\final.md'; """
+         r"""$content = ($parts | ForEach-Object { Get-Content $_.FullName -Raw }) -join "`r`n`r`n"; """
+         r"""[System.IO.File]::WriteAllText($out, $content, [System.Text.Encoding]::UTF8); """
+         r"""$orig = Get-Content 'X:\fixture\before.md' -Raw; $new = Get-Content $out -Raw; """
+         r'''"orig=$($orig.Length) new=$($new.Length) lines=$((Get-Content $out).Count)"''')
+SHELL = definition("shell")
+SHELL["function"]["parameters"]["properties"] = {"command":{"type":"string"}}
+TOOLS = [SHELL,definition("edit"),definition("write"),definition("read")]
+COUNT = "(Get-Content 'X:\\fixture\\final.md').Count"
+
+def pair(name, args, n, result):
+    out=prior(name,args,result=result)
+    out[0]['tool_calls'][0]['id']=out[1]['tool_call_id']='op_'+str(n)
+    return out
+
+def job(cmd=MERGE, n=1, result="orig=101 new=95 lines=19"):
+    return pair('shell',dict(command=cmd),n,result)
+
+def change(path=PART,n=2,result='Edited chapters/chunk20b.md (1 replacement)'):
+    return pair('edit',dict(path=path,oldString='old',newString='new'),n,result)
+
+def rebuild_history():
+    return (job(MERGE.replace('lines=', '行数: '),0)
+          + change(r'X:\fixture\chapters\chunk21.md',1)
+          + job(MERGE,2)
+          + pair('write',dict(path=PART,content='old'),3,
+                 [dict(type="text",text="Created file successfully: chapters/chunk20b.md")])
+          + change(PART,4,"Error: oldString not found")
+          + change(PART,5,[dict(type="text",text="Edited chapters/chunk20b.md (1 replacement)")]))
+
+def simulate(past,cmd=MERGE,retry='No change.',**opts):
+    return run(['Plan.</think>'+call('shell',command=cmd),retry],level='xhigh',past=past,
+               opts={'tools':TOOLS,**opts})
+
+class DependencyTests(unittest.TestCase):
+    def allowed(self, history, cmd=MERGE, retry=None):
+        v,d,t,c,e=simulate(history,cmd,retry or 'Unused.')
+        self.assertEqual([x.arguments for x in c],[dict(command=cmd)])
+        self.assertEqual([x.kind for x in e if x.kind.startswith("tool")],["tool_start","tool_args","tool_call"])
+        self.assertEqual(v.engine.closed,1)
+        self.assertIn("file_recheck",d["loop_guard"]["actions"])
+        self.assertEqual(d['loop_guard']['tool_resumes'],0)
+        self.assertNotIn("Strata",t)
+
+    def blocked(self, history, cmd=MERGE):
+        v,d,t,c,e=simulate(history,cmd,call('shell',command=cmd))
+        self.assertFalse(c)
+        self.assertFalse(any(x.kind.startswith("tool") for x in e))
+        self.assertEqual(d["loop_guard"]["tool_resume_outcome"],"blocked_again")
+        self.assertEqual(v.engine.closed,2)
+
+    def test_updated_inputs(self):
+        self.allowed(rebuild_history(),retry=call('shell',command=MERGE))
+
+    def test_sse_updated_inputs(self):
+        v,r=post_script(['Check.</think>'+call('shell',command=MERGE),call('shell',command=MERGE)],dict(
+            stream=True,tools=TOOLS,messages=[dict(role='user',content='Rebuild.')]+rebuild_history(),
+            reasoning_effort='xhigh',tool_choice='auto'))
+        choices=[x['choices'][0] for x in r if x.get('choices')]
+        self.assertEqual([x['finish_reason'] for x in choices if x['finish_reason']],['tool_calls'])
+        parts=[p for c in choices for p in c["delta"].get("tool_calls",[])]
+        self.assertEqual([p['function']['name'] for p in parts if p.get('id')],['shell'])
+        self.assertEqual(json.loads(''.join(p['function'].get('arguments','') for p in parts)),dict(command=MERGE))
+        self.assertEqual(v.engine.closed,1)
+
+    def test_creation_without_edit(self):
+        self.allowed(rebuild_history()[:-4])
+
+    def test_one_per_real_change(self):
+        self.allowed(job()+change())
+        self.blocked(job()+change()+job(n=3))
+        self.allowed(job()+change()+job(n=3)+change(n=4))
+        v,d,t,c,e=simulate(rebuild_history(), MERGE)
+        self.assertEqual(len(c),1)
+
+    def test_only_input_changes(self):
+        for path in (OUTPUT,r"X:\fixture\chapters\sub\chunk1.md",r"X:\other\chunk1.md",
+                     r"X:\fixture\chapters\chunk1.md.bak",r"X:\fixture\chapters\intro.md",r"X:\fixture\before.md"):
+            with self.subTest(path=path): self.blocked(job()+change(path))
+        self.allowed(job()+change("x:/FIXTURE/chapters/CHUNK3.MD"))
+
+    def test_no_false_success(self):
+        for result in ['Error: edit failed', 'not changed', 'Edited x (0 replacements)', 'Permission denied',
+                       'Success: no changes','Edited x (failed)', json.dumps({'success':False})]:
+            with self.subTest(result=result): self.blocked(job()+change(result=result))
+        self.blocked(job()+change()[:-1])
+        self.blocked(job()[:-1]+change())
+        p=job()+change()
+        p[-1]['tool_call_id']='somebody_else'
+        self.blocked(p)
+        p=job()+change()
+        p[-1]['is_error']=True
+        self.blocked(p)
+        p=job()+change()
+        p[0]['tool_calls']+=p[2]['tool_calls']
+        self.blocked(p[:2]+p[3:])
+
+    def test_no_replay_unknown_effects(self):
+        for cmd in (MERGE+'; Remove-Item out', MERGE+'; Start-Process app',
+                    MERGE.replace('WriteAllText','AppendAllText'), MERGE.replace(GLOB,r'X:\fixture\*\chunk*'),
+                    MERGE.replace(OUTPUT,r'X:\fixture\chapters\chunkALL.md'),
+                    MERGE.replace('orig=', '$(Invoke-Expression $x)orig='),
+                    MERGE.replace('$content,','$content+$new,'),
+                    "Add-Content '"+OUTPUT+"' (Get-Content '"+GLOB+"')",
+                    "Remove-Item '"+GLOB+"'", "Write-Output '"+GLOB+"'", "not-a-job "+GLOB):
+            with self.subTest(command=cmd[:75]): self.blocked(job(cmd)+change(),cmd)
+
+    def test_independent_checked_read_on_resume(self):
+        other="(Get-Content 'X:\\fixture\\other.md').Count"
+        v,d,t,c,e=simulate(job(),MERGE,call("shell",command=other))
+        self.assertEqual([x.arguments for x in c],[dict(command=other)])
+        self.assertEqual(d['loop_guard']['tool_resume_outcome'],'new_tool')
+        self.assertEqual(v.engine.closed,2)
+
+    def test_not_an_unrestricted_retry(self):
+        for cmd in (MERGE,MERGE+'; Remove-Item out',"Write-Output 12",MERGE.replace(OUTPUT,r'X:\fixture\other.md')):
+            with self.subTest(command=cmd[:75]):
+                v,d,t,c,e=simulate(job(),MERGE,call('shell',command=cmd))
+                self.assertFalse(c)
+                self.assertEqual(d['loop_guard']['tool_resume_outcome'],'blocked_again')
+
+    def test_alternate_syntax(self):
+        for cmd in (MERGE.replace("$parts","$files").replace("$content","$body").replace("$out","$dest"),
+                    MERGE.replace("Get-ChildItem '"+GLOB+"'",r"""Get-ChildItem -LiteralPath 'X:\fixture\chapters' -Filter 'chunk*.md' -File"""),
+                    MERGE.replace("Get-ChildItem","Get-ChildItem -Path").replace("; ","\n"),
+                    MERGE.replace("Sort-Object Name","Sort-Object -Property Name").replace("Get-Content $_","Get-Content -LiteralPath $_"),
+                    MERGE.split("; $orig")[0], "Get-Content '"+GLOB+"' -Raw"):
+            with self.subTest(cmd=cmd[:120]): self.allowed(job(cmd)+change(),cmd)
+
+    def test_long_gap(self):
+        rows=sum((pair('read',dict(path=f'{i}.txt'),i+30,'ok') for i in range(P.recent_calls+2)),[])
+        self.allowed(job()+rows+change())
+        self.blocked(job()+rows+change(r'X:\other.md'))
+
+    def test_output_changed_after_input(self):
+        self.blocked(job()+change()+change(OUTPUT,3))
+
+    def test_consumed_even_when_only_report_labels_change(self):
+        alternate=MERGE.replace("orig=", "initial length: ").replace("lines=", "行数: ")
+        self.allowed(job()+change(),alternate)
+        self.blocked(job()+change()+job(n=3),alternate)
+        self.blocked(job(alternate),MERGE)
+        v,d,t,c,e=run([call("shell",command=MERGE)+call("shell",command=alternate),"Unused."],
+                      past=rebuild_history(),opts={"tools":TOOLS})
+        self.assertEqual([x.arguments for x in c],[dict(command=MERGE)])
+        self.assertEqual(d["loop_guard"]["block_reasons"],["same_response"])
+        self.assertEqual(d["loop_guard"]["tool_resumes"],0)
+
+    def test_output_name_and_transform_are_material(self):
+        for alt in (MERGE.replace(OUTPUT,r'X:\fixture\other.md'),
+                    MERGE.replace('Sort-Object Name','Sort-Object FullName'),
+                    MERGE.replace('Get-Content $out).Count','Get-Content $out).Length')):
+            with self.subTest(command=alt[:85]):
+                v,d,t,c,e=simulate(job(),alt)
+                self.assertEqual([x.arguments for x in c],[dict(command=alt)])
+                self.assertFalse(d["loop_guard"]["actions"])
+
+    def test_ambiguous_id_cannot_expire(self):
+        rows=job()+change()[:-1]+change()
+        self.blocked(rows)
+        rows=job()+change()
+        rows[-1]["name"]="write"
+        self.blocked(rows)
+
+    def test_older_ambiguous_and_unconfirmed_jobs_remain_blocked(self):
+        self.blocked(job()[:-1]+change()+job(n=3)+change(n=4))
+        p=job()+change()
+        p[-1]['tool_call_id']=None
+        self.blocked(p)
+        self.blocked(change()+job())
+
+    def test_same_named_read_with_different_target(self):
+        other="Get-Content 'X:\\fixture\\other.md' -Raw"
+        for cmd in (COUNT, "Get-Content 'X:\\fixture\\final.md'"):
+            v,d,t,c,e=simulate(job(cmd),cmd,call('shell',command=other))
+            self.assertEqual([x.arguments for x in c],[dict(command=other)])
+            self.assertEqual(d['loop_guard']['tool_resume_outcome'],'new_tool')
+
+    def test_no_out_of_order_release(self):
+        pending=job()
+        changes=change()
+        for past in (pending[:1]+changes+pending[1:],pending[:1]+changes[:1]+pending[1:]+changes[1:]):
+            rows=L.history([{'role':'user','content':'test'}]+past,P.recent_calls,keep_writes=True)
+            self.assertNotIn("stale",[state for _,state in rows])
+
+    def test_no_id_only_single_immediately_linked_steps(self):
+        past=job()+change()
+        for row in past:
+            if row["role"]=="assistant": row['tool_calls'][0].pop('id')
+            else: row.pop("tool_call_id")
+        rows=L.history([{'role':'user','content':'test'}]+past,P.recent_calls,keep_writes=True)
+        self.assertEqual([r[1] for r in rows],['stale','ok'])
+        past.insert(3,{'role':'assistant','content':'More'})
+        rows=L.history([{'role':'user','content':'test'}]+past,P.recent_calls,keep_writes=True)
+        self.assertNotIn("stale",[r[1] for r in rows])
+
+    def test_search_inputs(self):
+        for name,args in [('glob',{'path':r'X:\fixture\chapters','pattern':'chunk*.md'}),
+                          ('grep',{'path':r'X:\fixture\chapters','include':'chunk*.md','pattern':'word'})]:
+            rows=pair(name,args,1,'A')+pair(name,args,2,'B')+change(n=3)
+            got=L.history([{'role':'user','content':'test'}]+rows,P.recent_calls)
+            self.assertEqual([r[1] for r in got],['stale','stale','ok'])
+
+    def test_original_and_simpler_form_with_other_characters(self):
+        for cmd in (MERGE.replace("[System.IO.File]::WriteAllText($out, $content, [System.Text.Encoding]::UTF8)",
+                                  "Set-Content -LiteralPath $out -Value $content -Encoding utf8"),
+                    MERGE.replace("chunk*.md","chunk???.md"),
+                    MERGE.replace("chunk*.md","*.md")):
+            self.allowed(job(cmd)+change(),cmd)
+
+    def test_report_on_new_output_is_not_a_repeat(self):
+        past=job(COUNT,0)+job()+change()+job(n=3)
+        self.allowed(past,COUNT)
+        self.blocked(past+job(COUNT,4),COUNT)
+        self.blocked(job(COUNT,0)+job(result='Error: build failed'),COUNT)
+        self.blocked(job(COUNT,0)+job()[:-1],COUNT)
+        self.blocked(job(COUNT,0)+job(MERGE.replace(OUTPUT,r'X:\fixture\other.md')),COUNT)
+
+    def test_build_does_not_automatically_unlock_another_build(self):
+        downstream=MERGE.replace(GLOB,r'X:\fixture\fin*.md').replace(OUTPUT,r'X:\elsewhere\combined.md')
+        self.blocked(job(downstream,0)+job(),downstream)
+
+    def test_read_contents_after_count_is_distinct(self):
+        for other in ("Get-Content -Raw '"+OUTPUT+"'","Get-Item '"+OUTPUT+"'"):
+            v,d,t,c,e=simulate(job(COUNT),COUNT,call("shell",command=other))
+            self.assertEqual([x.arguments for x in c],[dict(command=other)])
+            self.assertEqual(d['loop_guard']['tool_resume_outcome'],'new_tool')
+        for spelling in ("(Get-Content -LiteralPath 'x:/fixture/FINAL.md').Count",
+                         "@(Get-Content 'X:\\fixture\\final.md').Length"):
+            v,d,t,c,e=simulate(job(COUNT),COUNT,call("shell",command=spelling))
+            self.assertFalse(c)
+
+    def test_long_conversation_keeps_one_complete_call(self):
+        v,r=post_script(['Check.</think>'+call('shell',command=MERGE),'Unused.'],dict(
+            stream=True,stream_options={'include_usage':True},tools=TOOLS,
+            messages=[dict(role='user',content='Rebuild.'+' alpha'*159000)]+rebuild_history(),
+            reasoning_effort='xhigh',max_tokens=768,tool_choice='auto'))
+        self.assertGreater(r[-1]['usage']['prompt_tokens'],159000)
+        self.assertEqual(len({row['id'] for row in r}),1)
+        self.assertEqual([x['finish_reason'] for row in r for x in row['choices'] if x.get('finish_reason')],['tool_calls'])
+        self.assertEqual(v.engine.closed,1)
+
+    def test_exact_recheck_on_resume(self):
+        unrelated=COUNT.replace("final.md","other.md")
+        p=job(unrelated,20)+rebuild_history()
+        v,d,t,c,e=simulate(p,unrelated,call("shell",command=MERGE))
+        self.assertEqual([x.arguments for x in c],[dict(command=MERGE)])
+        self.assertEqual(d["loop_guard"]["tool_resume_outcome"],"new_tool")
+        self.assertEqual(v.engine.closed,2)
+
 
 if __name__=='__main__':unittest.main(verbosity=2)

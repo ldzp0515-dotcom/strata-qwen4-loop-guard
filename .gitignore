@@ -7,3 +7,5 @@ __pycache__/
 .env.*
 *.before-loop-guard-v4
 *.loop-guard-v4.pending
+*.before-loop-guard-v5
+*.loop-guard-v5.pending

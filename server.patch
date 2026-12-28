@@ -5,9 +5,9 @@
  
  class Service:
 +    qwen_guard_revision = 2
-+    # Revision 2 is the server hook ABI. The policy implements guard V4.
++    # Revision 2 is the server hook ABI. Use a separate module for V5.
 +    from pathlib import Path as _LoopGuardPath
-+    from serve.strata_loop_guard import Policy as _LoopGuardPolicy
++    from serve.strata_loop_guard_v5 import Policy as _LoopGuardPolicy
 +    qwen_guard_policy = _LoopGuardPolicy.read(_LoopGuardPath(__file__).with_name("qwen-loop-guard.json"))
      def __init__(self, engine: Engine, tokenizer, template: ChatTemplate, model_name: str = "qwen3.8-flash-next",
                   vision: Vision | None = None, sampling_defaults: dict | None = None,

@@ -2,6 +2,7 @@
 from __future__ import annotations
 from collections import deque
 from dataclasses import dataclass, asdict
+from fnmatch import fnmatchcase
 import json
 import ntpath
 import re
@@ -54,7 +55,7 @@ class Policy:
         return p
 
     def info(self):
-        return dict(version=4, **asdict(self))
+        return dict(version=5, **asdict(self))
 
     def prepare(self, messages, cancel, request=None):
         if cancel is None:
@@ -121,6 +122,12 @@ def key_for(name, args):
             return None
     if not isinstance(args, dict):
         return None
+    if name in ("shell", "powershell") and args.keys() == {"command"}:
+        operation = _shell_operation(args["command"])
+        if operation and operation.recipe:
+            # Ignore edits to static labels in a length report, not changes to
+            # the build or the actual measurements. The emitted call is untouched.
+            args = {"command": operation.recipe}
     try:
         return name, json.dumps(args, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
     except (TypeError, ValueError, RecursionError):
@@ -184,6 +191,168 @@ def _check_path(key):
     return None
 
 
+@dataclass(frozen=True)
+class _FileOperation:
+    """Proven local reads or a bounded rebuild from inputs into a separate output."""
+    source: str
+    output: str | None = None
+    recipe: str | None = None
+    kind: str = "read"
+
+    def uses(self, path):
+        if '*' not in self.source and '?' not in self.source:
+            return self.source == path
+        folder, pattern = ntpath.split(self.source)
+        actual, leaf = ntpath.split(path)
+        return folder == actual and fnmatchcase(leaf, pattern)
+
+
+# Parse data only. No shell, filesystem lookups, variable expansion or arbitrary
+# expressions. Unrecognised commands retain the normal mutation protections.
+_WORD = r"""(?:'[^'"\r\n]+'|"[^'"\r\n]+")"""
+_VAR = r"\$[a-z_][a-z_0-9]*"
+_ACCESS = re.compile(
+    rf"(?P<cmd>Get-Content|Get-ChildItem|Get-Item|Test-Path)(?P<raw_first>\s+-Raw)?\s+"
+    rf"(?:(?P<mode>-Path|-LiteralPath)\s+)?(?P<path>{_WORD})"
+    rf"(?P<raw>\s+-Raw)?(?:\s+-Filter\s+(?P<filter>{_WORD}))?(?P<file>\s+-File)?"
+    rf"(?P<sort>\s*\|\s*Sort-Object\s+(?:-Property\s+)?(?:Name|FullName))?", re.I | re.ASCII)
+_ASSIGN = re.compile(rf"({_VAR})\s*=\s*(.+)", re.I | re.ASCII)
+_JOIN = re.compile(
+    rf"\(\s*({_VAR})\s*\|\s*ForEach-Object\s*\{{\s*Get-Content\s+(?:-LiteralPath\s+|-Path\s+)?"
+    rf"\$_\.FullName\s+-Raw\s*}}\s*\)\s*-join\s+"
+    r"""(?:"(?:`[rn]| )*"|'[ ,.-]*')""", re.I | re.ASCII)
+_OVERWRITE = re.compile(
+    rf"\[(?:System\.)?IO\.File\]::WriteAllText\(\s*({_VAR})\s*,\s*({_VAR})"
+    rf"(?:\s*,\s*\[(?:System\.)?Text\.Encoding\]::UTF8)?\s*\)"
+    rf"|Set-Content\s+(?:-LiteralPath\s+|-Path\s+)?({_VAR})\s+(?:-Value\s+)?({_VAR})"
+    rf"(?:\s+-Encoding\s+utf8(?:NoBOM|BOM)?)?", re.I | re.ASCII)
+_STAT = re.compile(
+    rf"\$\(\s*(?:({_VAR})|\(\s*Get-Content\s+(?:-LiteralPath\s+|-Path\s+)?({_VAR})\s*\))"
+    r"\.(?:Length|Count)\s*\)", re.I | re.ASCII)
+
+
+def _source(path):
+    """A wildcard may select basenames, never directories, drives or arbitrary expressions."""
+    directory, leaf = ntpath.split(path)
+    if (not leaf or len(path) > 4096 or '*' in directory or '?' in directory or
+            not _target(path.replace('*', 'x').replace('?', 'x'))):
+        return None
+    return ntpath.normcase(path)
+
+
+def _access(text):
+    match = _ACCESS.fullmatch(text)
+    if not match:
+        return None
+    cmd = match['cmd'].lower()
+    path = match['path'][1:-1]
+    listing = cmd == 'get-childitem'
+    if (match['mode'] or '').lower() == '-literalpath' and not _target(path):
+        return None
+    if (not listing and (match['file'] or match['sort'] or match['filter'])) or (
+            (match['raw'] or match['raw_first']) and cmd != 'get-content') or (
+            match['raw'] and match['raw_first']):
+        return None
+    if match['filter']:
+        pattern = match['filter'][1:-1]
+        if not _target(path) or ntpath.basename(pattern) != pattern:
+            return None
+        path = ntpath.join(path, pattern)
+    return _source(path)
+
+
+def _report(text, paths, data):
+    # A trailing length/line report can only read literals, the output or
+    # locally bound text. Reject any other interpolation or side effects.
+    assignment = _ASSIGN.fullmatch(text)
+    if assignment:
+        name, expression = assignment[1].lower(), assignment[2]
+        read = re.fullmatch(rf"Get-Content\s+(?:-LiteralPath\s+|-Path\s+)?({_WORD}|{_VAR})(?:\s+-Raw)?",
+                            expression, re.I | re.ASCII)
+        if (name in paths or name in data or not read or
+                not (read[1].lower() in paths or _target(read[1][1:-1]))):
+            return False
+        data.add(name)
+        return True
+    if not re.fullmatch(r'"[^"`]*"', text):
+        return False
+    for stat in _STAT.finditer(text):
+        if stat[1] and stat[1].lower() not in data or stat[2] and stat[2].lower() not in paths:
+            return False
+    return '$' not in _STAT.sub('', text)
+
+
+def _shell_operation(command):
+    """Only accept a complete known operation, never a path found in an arbitrary command."""
+    if not isinstance(command, str) or len(command) > 8192:
+        return None
+    parts = [s.strip() for s in re.split(r"[;\r\n]", command) if s.strip()]
+    if len(parts) == 1:
+        source = _access(parts[0])
+        return _FileOperation(source, kind=parts[0].split()[0].lower()) if source else None
+    if not 4 <= len(parts) <= 16:
+        return None
+    # Follow provenance through list -> sorted read/join -> overwrite. Names
+    # and paths are user-defined. An extra statement invalidates the whole plan.
+    paths, lists, data = {}, {}, {}
+    for i, statement in enumerate(parts):
+        assignment = _ASSIGN.fullmatch(statement)
+        if not assignment:
+            break
+        name, rhs = assignment[1].lower(), assignment[2]
+        if name in paths or name in lists or name in data or name in {'$_','$null','$true','$false'}:
+            return None
+        if re.fullmatch(_WORD, rhs) and (dest := _target(rhs[1:-1])):
+            paths[name] = dest
+        elif rhs.lower().startswith('get-childitem') and (src := _access(rhs)):
+            lists[name] = src
+        elif (join := _JOIN.fullmatch(rhs)) and join[1].lower() in lists:
+            data[name] = lists[join[1].lower()]
+        else:
+            return None
+    overwrite = _OVERWRITE.fullmatch(parts[i])
+    if not overwrite or len(data) != 1 or len(paths) != 1 or len(lists) != 1:
+        return None
+    output = paths.get((overwrite[1] or overwrite[3]).lower())
+    source = data.get((overwrite[2] or overwrite[4]).lower())
+    if not output or not source:
+        return None
+    if _FileOperation(source).uses(output):
+        return None
+    known = set(data)
+    recipe = parts[:i+1]
+    for report in parts[i+1:]:
+        if not _report(report, paths, known):
+            return None
+        if report.startswith('"'):
+            report = '"' + ''.join(m[0] for m in _STAT.finditer(report)) + '"'
+        recipe.append(report)
+    return _FileOperation(source, output, ';'.join(recipe))
+
+
+def _file_operation(key):
+    if key is None:
+        return None
+    if path := _check_path(key):
+        return _FileOperation(path, kind="count" if key[0] in ('shell','powershell') else "read")
+    if key[0] in ('shell', 'powershell'):
+        args = json.loads(key[1])
+        if args.keys() == {'command'}:
+            return _shell_operation(args['command'])
+    if key[0] in ('glob','grep'):
+        args = json.loads(key[1])
+        pattern = args.get('pattern' if key[0] == 'glob' else 'include', '*')
+        root = args.get('path')
+        if (args.keys() <= {'path','pattern','include'} and isinstance(pattern,str)
+                and _target(root) and ntpath.basename(pattern) == pattern):
+            source = _source(ntpath.join(root,pattern))
+            if source:
+                search = args.get('pattern') if key[0] == 'grep' else ''
+                if isinstance(search, str):
+                    return _FileOperation(source, kind=key[0] + ':' + search)
+    return None
+
+
 def _changed_path(key, msg):
     name, serialized = key
     if name not in {"edit", "write", "write_file", "multiedit"}:
@@ -194,11 +363,13 @@ def _changed_path(key, msg):
     if not isinstance(content, str):
         return None
     result = content.strip()
-    if not re.match(r"^(?:edited |wrote |written |success(?:ful(?:ly)?)?\b|file (?:changed|written|updated|edited) successfully\b|已成功(?:编辑|写入|修改))", result, re.I):
+    if not re.match(r"^(?:edited |wrote |written |(?:created|updated) file successfully\b|success(?:ful(?:ly)?)?\b|file (?:changed|written|updated|edited|created) successfully\b|已成功(?:编辑|写入|修改|创建))", result, re.I):
         return None
-    if re.search(r"\b(?:0 replacements?|failed|unchanged|denied|no changes?|no edits?)\b|未修改|失败", result, re.I):
+    if re.search(r"\b(?:0 (?:replacements?|changes?|edits?)|failed|unchanged|denied|no changes?|no edits?|not changed|skipped|aborted|cancelled)\b|未修改|失败", result, re.I):
         return None
     args = json.loads(serialized)
+    if "action" in args or "command" in args:
+        return None
     if name == "edit" and "oldString" in args and args["oldString"] == args.get("newString"):
         return None
     return _file_arg(args)
@@ -212,6 +383,7 @@ class _PriorCall:
     single: bool
     state: str | None = None
     completed: int | None = None
+    operation: _FileOperation | None = None
 
 
 def _read_position(key):
@@ -264,33 +436,52 @@ def history(messages, limit, *, keep_writes=False):
                     key = key_for(fn.get("name"), fn.get("arguments", {}))
                     if key:
                         row = _PriorCall(key, call.get("id"), index, len(calls) == 1)
+                        row.operation = _file_operation(key)
                         recent.append(row)
-                        if keep_writes and MUTATE.search(key[0]) and not _check_path(key):
+                        if keep_writes and MUTATE.search(key[0]) and (not row.operation or row.operation.output):
                             writes.append(row)
         elif msg.get("role") == "tool":
             cid = msg.get("tool_call_id")
-            for row in recent:
-                if row.state is None and (not cid or not row.cid or row.cid == cid):
-                    row.state = "error" if failed(msg) else "ok"
-                    # Strata's OpenAI conversion strips both IDs. In that representation
-                    # accept only an adjacent, single-call result, never guess across a batch.
-                    exact = bool(cid and row.cid == cid)
-                    adjacent = (not cid and not row.cid and row.single and row.requested + 1 == index)
-                    row.completed = index if exact or adjacent else None
-                    # Expire a prior read only if it completed before a separate, successful
-                    # edit of that file. Calls in a parallel batch have no known ordering.
-                    if row.completed is not None and row.state == "ok":
-                        changed = _changed_path(row.key, msg)
-                        if changed:
-                            for earlier in recent:
-                                if (earlier.state == "ok" and earlier.completed is not None and
-                                        earlier.completed < row.requested and _check_path(earlier.key) == changed):
-                                    earlier.state = "stale"
-                    break
+            # A retained overwrite can outlive the short read window. Include
+            # retained calls as well so that later edits can invalidate them.
+            retained = {id(r):r for r in writes}
+            retained.update((id(r), r) for r in recent)
+            candidates = [r for r in retained.values() if r.state is None and
+                          ((cid and cid == r.cid) or
+                           (not cid and not r.cid and r.single and r.requested + 1 == index))]
+            if len(candidates) != 1:
+                continue
+            row = candidates[0]
+            if msg.get('name') and msg['name'] != row.key[0]:
+                continue
+            row.state = "error" if failed(msg) else "ok"
+            row.completed = index
+            if row.state != "ok":
+                continue
+            # A completed rebuild also invalidates diagnostics on the newly
+            # produced file. Never allow one shell job to unlock another write.
+            produced = row.operation.output if row.operation else None
+            changed = produced or _changed_path(row.key, msg)
+            if not changed:
+                continue
+            # The previous operation must already have finished *before*
+            # the edit was requested. An edit to the destination is not
+            # permission to overwrite it. In-flight and parallel calls stay put.
+            for earlier in retained.values():
+                op = earlier.operation
+                if (op is None or earlier.completed is None or earlier.completed >= row.requested):
+                    continue
+                if produced and op.output:
+                    continue
+                if op.output == changed:
+                    if earlier.state == "stale":
+                        earlier.state = "ok"
+                elif op.uses(changed):
+                    earlier.state = "stale"
     # Unrelated reads must not flush all evidence of a completed write. This is
     # still per user turn, with at most 'limit' additional mutation records.
     recent_ids = {id(row) for row in recent}
-    older = [(r.key,r.state) for r in writes if id(r) not in recent_ids and r.state in ("ok",None)]
+    older = [(r.key,r.state) for r in writes if id(r) not in recent_ids and r.state in ("ok","stale",None)]
     return tuple(older + [(row.key,row.state) for row in recent])
 
 
@@ -305,6 +496,7 @@ class Guard:
         self.delivered_tool = False
         self.blocked_name = None
         self.blocked_read = None
+        self.blocked_operation = None
         self.block_reasons = []
         self.declared_names = set()
         self.batch_start = self.batch_cut = None
@@ -366,9 +558,12 @@ class Guard:
         if self.blocked_read is not None and self.blocked_name in declared:
             instruction += ("Answer directly, or use a different authorized step. If necessary read a "
                             "DIFFERENT file, offset or page. Do not repeat the same read.")
+        elif self.blocked_name in {"shell","powershell"} and self.blocked_name in declared:
+            instruction += ("Use an independent read-only file check if needed, or re-run a prior build only "
+                            "if its input files changed successfully since then. Otherwise answer directly.")
         elif self.resume_rechecks:
-            instruction += ("Answer directly or take a different authorized step. The blocked tool may only "
-                            "recheck a file that was successfully edited since the last check.")
+            instruction += ("Answer directly or take a different authorized step. Only recheck a file whose "
+                            "inputs have been successfully updated since the last check.")
         elif self.allowed_on_resume:
             instruction += ("Answer directly, or if required use a DIFFERENT authorized tool for the next "
                             "distinct step. If evidence is missing, say exactly what is missing.")
@@ -531,11 +726,20 @@ class Guard:
     def _block(self, call, reason, key, n):
         self.blocked_name = call.name
         self.blocked_read = _read_position(key)
+        self.blocked_operation = _file_operation(key)
         self.stop = "duplicate_tool"
         if self.resume_count:
             self.resume_outcome = "blocked_again"
         self.block_reasons.append(reason)
         self.note(self.stop, n)
+
+    def _independent_check(self, key):
+        """Permit a different proven read on retry, never a free-form shell command."""
+        if (not key or key[0] != self.blocked_name or key[0] not in self.declared_names
+                or key[0] not in {"shell", "powershell", "glob", "grep"}):
+            return False
+        op = _file_operation(key)
+        return bool(op and not op.output and op != self.blocked_operation)
 
     def events(self, events, Event, n):
         """Gate duplicate candidates BEFORE streaming their name or arguments to a tool executor."""
@@ -574,7 +778,8 @@ class Guard:
                 elif self.resume_count and position is not None and position == self.blocked_read:
                     reason = "resume_not_distinct"
                 elif (self.resume_count and e.call.name not in self.allowed_on_resume
-                      and key not in self.resume_rechecks and not distinct):
+                      and key not in self.resume_rechecks and not distinct
+                      and not self._independent_check(key)):
                     reason = "resume_not_distinct"
                 else:
                     reason = self._duplicate_reason(e.call, key)
