@@ -9,3 +9,5 @@ __pycache__/
 *.loop-guard-v4.pending
 *.before-loop-guard-v5
 *.loop-guard-v5.pending
+*.before-loop-guard-v7.1.1
+*.loop-guard-v7.1.1.pending

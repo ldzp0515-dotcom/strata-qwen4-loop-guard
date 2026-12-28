@@ -9,6 +9,10 @@ from unittest.mock import Mock, patch
 
 import install
 import strata_loop_guard as guard
+if __package__:
+    from . import fixtures_array as arr
+else:
+    import fixtures_array as arr
 
 
 POLICY = guard.Policy.read(install.HERE / install.CONFIG)
@@ -25,7 +29,8 @@ def turn(name, args, result, cid):
 
 class CoreTests(unittest.TestCase):
     def test_policy(self):
-        self.assertEqual(POLICY.info()["version"], 5)
+        self.assertEqual(POLICY.info()["version"], 7.1)
+        self.assertEqual(POLICY.info()["tool_revision"], "7.1.1")
         self.assertTrue(POLICY.enabled and POLICY.resume_after_duplicate)
 
     def test_invalid_limits(self):
@@ -74,6 +79,44 @@ class CoreTests(unittest.TestCase):
         rows = [{"role": "user"}] + turn("read", args, "OK", "A")
         rows += turn("edit", args, "Error: no changes", "B")
         self.assertEqual([s for _, s in guard.history(rows, 8)], ["ok", "error"])
+
+    def test_file_list_recheck(self):
+        for cmd in (arr.TALLY, arr.BUILD):
+            with self.subTest(kind=guard._shell_operation(cmd).kind):
+                self.assertEqual(len(guard._shell_operation(cmd).source), 15)
+                args = {"command": cmd}
+                rows = [{"role": "user"}] + turn("shell", args, "OK", "A")
+                rows += turn("edit", {"path": arr.UNIT}, "Edited unit03.md (1 replacement)", "B")
+                state = SimpleNamespace()
+                POLICY.prepare(rows, state)
+                g = POLICY.begin(state, {})
+                call = SimpleNamespace(name="shell", arguments=args)
+                key = guard.key_for("shell", args)
+                self.assertFalse(g._duplicate_reason(call, key))
+                self.assertEqual(g._duplicate_reason(call, key), "same_response")
+                POLICY.prepare(rows + turn("shell", args, "OK", "C"), state)
+                self.assertEqual(POLICY.begin(state, {})._duplicate_reason(call, key), "completed_or_pending")
+
+    def test_file_list_unrelated_edit(self):
+        for path in (arr.DEST, arr.ROOT + r"\unit99.md"):
+            rows = [{"role": "user"}] + turn("shell", {"command": arr.BUILD}, "OK", "A")
+            rows += turn("edit", {"path": path}, "Edited file (1 replacement)", "B")
+            self.assertEqual(guard.history(rows, 8)[0][1], "ok")
+
+    def test_file_list_unsafe_rebuilds(self):
+        for cmd in (arr.BUILD + "; Add-Content extra.txt text", arr.BUILD.replace(arr.DEST, arr.UNIT),
+                    arr.BUILD.replace("unit03", "$dynamic"), arr.BUILD.replace("unit03", "unit02")):
+            self.assertIsNone(guard._shell_operation(cmd))
+
+    def test_notices_only_filtered_in_prompt(self):
+        text = "Prior response\n\n" + guard.WRITE_CONFLICT_NOTE
+        raw = [{"role": "assistant", "content": text}, {"role": "user", "content": "Continue"}]
+        rendered = list(raw)
+        state = SimpleNamespace()
+        POLICY.prepare(rendered, state, {"messages": raw, "tools": [{"type": "function"}]})
+        self.assertEqual(raw[0]["content"], text)
+        self.assertEqual(rendered[0]["content"], "Prior response")
+        self.assertEqual(POLICY.begin(state, {}).filtered_notices, 1)
 
     def test_matching_glob_only(self):
         args = {"path": r"X:\fixture", "pattern": "input*.txt"}
@@ -166,10 +209,13 @@ class InstallerTests(unittest.TestCase):
     def test_matching_legacy_hook(self):
         lines = (install.HERE / "server.patch").read_text(encoding="utf-8").splitlines()
         additions = "\n".join(line[1:] for line in lines[2:] if line.startswith("+")).encode()
-        self.assertIn(b"from serve.strata_loop_guard_v5 import Policy", additions)
+        self.assertIn(b"from serve.strata_loop_guard_v711 import Policy", additions)
+        v5 = install.v5_hook(additions)
+        self.assertIn(b"from serve.strata_loop_guard_v5 import Policy", v5)
+        self.assertIn(b"Use a separate module for V5.", v5)
         old = install.legacy_hook(additions)
         self.assertIn(b"from serve.strata_loop_guard import Policy", old)
-        self.assertNotIn(b"strata_loop_guard_v5", old)
+        self.assertNotIn(b"strata_loop_guard_v711", old)
         with self.assertRaisesRegex(ValueError, "layout"):
             install.legacy_hook(additions + additions)
 

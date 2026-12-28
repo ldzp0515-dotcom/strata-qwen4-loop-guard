@@ -1,5 +1,8 @@
 """Offline replay with a real Strata tokenizer, parser, and HTTP stack; no inference."""
 import argparse
+from copy import deepcopy
+from dataclasses import replace
+import fixtures_array as arr
 import contextlib
 import io
 import json
@@ -19,16 +22,16 @@ control = args.control.resolve(strict=True)
 tp = args.tokenizer.resolve(strict=True)
 sys.path[:0] = [str(control), str(control / "tools")]
 
-from serve import server as S, strata_loop_guard_v5 as L
-from serve.strata_loop_guard_v5 import Policy, scores, history, Guard
+from serve import server as S, strata_loop_guard_v711 as L
+from serve.strata_loop_guard_v711 import Policy, scores, history, Guard
 from serve.frontend import ChatTemplate, openai_to_messages
 from serve.qwen4_dialect import effort_kwargs
 import strata_tokenizer as ST
 
 assert pathlib.Path(S.__file__).resolve() == control / "serve" / "server.py"
-assert pathlib.Path(L.__file__).resolve() == control / "serve" / "strata_loop_guard_v5.py"
+assert pathlib.Path(L.__file__).resolve() == control / "serve" / "strata_loop_guard_v711.py"
 P = S.Service.qwen_guard_policy
-assert isinstance(P, Policy) and P.info()["version"] == 5
+assert isinstance(P, Policy) and P.info()["version"] == 7.1 and P.info()["tool_revision"] == "7.1.1"
 cfg = {"model_name": "qwen4-local-test", "reasoning_loop_recovery": "recover"}
 vocab=json.loads((tp/'vocab.json').read_text('utf-8'))
 tokens=[None]*len(vocab)
@@ -739,10 +742,10 @@ class FileRecheck(unittest.TestCase):
         self.assertEqual(d['loop_guard']['tool_resume_outcome'],'kept_tool')
         self.assertEqual(v.engine.closed,1)
 
-    def test_recheck_during_retry_is_limited_to_stale_read(self):
+    def test_retry_allows_stale_read_and_new_command_but_not_exact_repeat(self):
         other={'command':'Write-Output "hello"'}
         past=self.req('shell',other,'op_0','ok')+self.past()
-        for candidate,allow in ((self.line_count,True),(other,False),({'command':'Write-Output 123'},False)):
+        for candidate,allow in ((self.line_count,True),(other,False),({'command':'Write-Output 123'},True)):
             v,d,t,c,e=run([call('shell',**other),call('shell',**candidate)],past=past,opts={'tools':[definition('shell'),definition('edit')]})
             self.assertEqual(len(c),int(allow))
             self.assertEqual(d['loop_guard']['tool_resume_outcome'],'new_tool' if allow else 'blocked_again')
@@ -1272,6 +1275,790 @@ class DependencyTests(unittest.TestCase):
         self.assertEqual([x.arguments for x in c],[dict(command=MERGE)])
         self.assertEqual(d["loop_guard"]["tool_resume_outcome"],"new_tool")
         self.assertEqual(v.engine.closed,2)
+
+
+A = r'X:\Fixture\book\unit6.md'
+B = r'X:\Fixture\book\unit7.md'
+C = r'X:\Fixture\book\unit8.md'
+EDIT = dict(path=A, oldString="the typo", newString="the correction")
+NEXT = dict(path=B, oldString="the typo", newString="the correction")
+OTHER = dict(path=A, oldString="other text", newString="a new line")
+STATS = (r"cd 'X:\Fixture\book'; $total = 0; Get-ChildItem unit*.md | ForEach-Object { "
+         r'$len = (Get-Content $_.FullName -Raw).Length; $total += $len }; '
+         r'"TOTAL=$total NEED=$((700-$total)) FILES=$((Get-ChildItem unit*.md).Count)"')
+DETAIL = STATS.replace('$total += $len', '$total += $len; "$($_.Name)=$len"')
+STATS2 = STATS.replace('unit*.md','note*.md')
+def tool(name, fields):
+    f=definition(name)
+    parms=f['function']['parameters']
+    parms['properties']={k:{'type':'string'} for k in fields}
+    parms['required']=list(fields)
+    return f
+
+PROGRESS_TOOLS=[tool('edit',EDIT),tool('write',('path','content')),definition('read'),SHELL]
+def edited(n=1,args=EDIT,result="Edited unit6.md (1 replacement)"):
+    return pair('edit',args,n,result)
+def created(path=B,n=2,result="Created file successfully: unit7.md"):
+    return pair('write',dict(path=path,content="the typo"),n,result)
+def sequence():
+    def batch(left,right):
+        left[0]['tool_calls']+=right[0]['tool_calls']
+        return [left[0],left[1],right[1]]
+    return (edited()+job(STATS,2)+batch(created(r'X:\Fixture\book\unit7a.md',3),created(r'X:\Fixture\book\unit7b.md',4))
+            + batch(created(r'X:\Fixture\book\unit7c.md',5),created(B,6)))
+
+def simulate_steps(first,second,past=None,level='xhigh',**kw):
+    return run([('Plan.</think>' if level!='off' else '')+first,second],level=level,
+               past=sequence() if past is None else past,opts={'tools':PROGRESS_TOOLS,**kw})
+
+def edit(args=EDIT):return call('edit',**args)
+def inspect_stats(cmd=STATS):return call('shell',command=cmd)
+
+class DistinctEdits(unittest.TestCase):
+    def check_one(self, inputs, expected, name='edit', passes=2):
+        svc,d,t,c,e=inputs
+        self.assertEqual([(x.name,x.arguments) for x in c],[(name,expected)])
+        self.assertEqual([x.kind for x in e if x.kind.startswith("tool")],["tool_start","tool_args","tool_call"])
+        self.assertEqual(svc.engine.closed,passes)
+        self.assertEqual(d['loop_guard']['tool_resumes'],passes-1)
+        self.assertFalse(d['loop_guard']['stop'])
+        self.assertNotIn('Strata',t)
+        if passes==2:self.assertEqual(d['loop_guard']['tool_resume_outcome'],'new_tool')
+
+    def blocked(self,inputs):
+        svc,d,t,c,e=inputs
+        self.assertFalse(c)
+        self.assertFalse([x for x in e if x.kind.startswith("tool")])
+        self.assertEqual(svc.engine.closed,2)
+        self.assertEqual(d['loop_guard']['tool_resume_outcome'],'blocked_again')
+        self.assertIn('停止重试',t)
+
+    def test_moved_to_fresh_file_same_replacement(self):
+        for level in ('xhigh','off'):
+            self.check_one(simulate_steps(edit(),edit(NEXT),level=level),NEXT)
+
+    def test_changed_site_in_same_file(self):
+        self.check_one(simulate_steps(edit(),edit(OTHER)),OTHER)
+        self.blocked(simulate_steps(edit(),edit(dict(EDIT,newString="reworded"))))
+
+    def test_confirmed_and_outstanding_edits(self):
+        for past in (edited()+edited(2,NEXT),edited()+edited(2,NEXT)[:-1],edited()+edited(2,NEXT)+created(C,3)):
+            self.blocked(simulate_steps(edit(),edit(NEXT),past))
+        self.blocked(simulate_steps(edit(),edit()))
+
+    def test_alias_and_redundant_defaults(self):
+        alias={'filePath':'x:/fixture/BOOK/UNIT6.md','oldString':EDIT['oldString'],'newString':EDIT['newString']}
+        self.blocked(simulate_steps(edit(),edit(alias)))
+        self.blocked(simulate_steps(edit(alias),edit()))
+        self.assertEqual(L.key_for('edit',dict(EDIT,replaceAll=False)),L.key_for('edit',alias))
+        self.assertNotEqual(L.key_for('edit',EDIT),L.key_for('edit',dict(EDIT,replaceAll=True)))
+
+    def test_unverified_edit_fields(self):
+        for other in [dict(NEXT,path=''),dict(NEXT,action='delete'),dict(NEXT,command='move'),
+                      dict(NEXT,filePath=B),dict(NEXT,oldString=''),dict(NEXT,newString=NEXT['oldString']),
+                      dict(NEXT,path=r'X:\Fixture\book\..\secret.md'),dict(NEXT,path=r'X:\Fixture\book\*.md')]:
+            with self.subTest(other=other):self.blocked(simulate_steps(edit(),edit(other)))
+
+    def test_distinct_create_and_previous_overwrite(self):
+        write=dict(path=B,content="the typo")
+        first=call('write',**write)
+        self.check_one(simulate_steps(first,call('write',path=C,content="new")),dict(path=C,content="new"),'write')
+        for arg in [write,dict(write,path='x:/fixture/book/unit7.md',content='overwrite'),dict(write,path=A),
+                    dict(write,path=C,append='true'),dict(write,path='relative.md')]:
+            self.blocked(simulate_steps(first,call('write',**arg)))
+
+    def test_cannot_switch_duplicate_to_opaque_command(self):
+        self.blocked(simulate_steps(inspect_stats(MERGE),inspect_stats('Write-Output 123'),job(MERGE)))
+        self.blocked(simulate_steps(inspect_stats(MERGE),inspect_stats(MERGE+'; Write-Output 123'),job(MERGE)))
+
+    def test_distinct_direct_does_not_require_resume(self):
+        self.check_one(simulate_steps(edit(NEXT),'not used'),NEXT,passes=1)
+
+    def test_failed_edit_retry_uses_existing_threshold(self):
+        self.check_one(simulate_steps(edit(),'unused',edited(result="Error: not found")),EDIT,passes=1)
+        self.blocked(simulate_steps(edit(),edit(),edited(result="Error")+edited(2,result="Error")))
+
+    def test_same_response_duplicate_filtered(self):
+        svc,d,t,c,e=simulate_steps(edit(),edit(NEXT)+edit(NEXT))
+        self.assertEqual([(x.name,x.arguments) for x in c],[('edit',NEXT)])
+        self.assertEqual(sum(x.kind=='tool_start' for x in e),1)
+        self.assertEqual(svc.engine.closed,2)
+        self.assertNotIn('Strata',t)
+
+    def test_adjacent_edit_survives_after_completed_duplicate(self):
+        for level in ("xhigh","off"):
+            for first,second,passes in [(edit()+edit(NEXT),'unused',1),(edit(),edit()+edit(NEXT),2)]:
+                with self.subTest(level=level,passes=passes):
+                    svc,d,t,c,e=simulate_steps(first,second,level=level)
+                    self.assertEqual(svc.engine.closed,passes)
+                    self.assertEqual([x.arguments for x in c],[NEXT])
+                    self.assertEqual(sum(x.kind=='tool_start' for x in e),1)
+                    self.assertNotIn("Strata",t)
+                    self.assertFalse(d['loop_guard']['stop'])
+
+    def test_scan_does_not_release_dependent_or_opaque_operations(self):
+        for tail in (edit(OTHER),call('write',path=C,content='overwrite'),
+                     edit(dict(NEXT,command="move")),inspect_stats(STATS),edit()):
+            svc,d,t,c,e=simulate_steps(edit()+tail,'Existing result.')
+            self.assertFalse(c)
+            self.assertFalse([x for x in e if x.kind.startswith('tool')])
+            self.assertEqual(t,'Existing result.')
+            retry_ids=svc.engine.passes[1][0][len(svc.engine.passes[0][0]):]
+            self.assertNotIn('</tool_call><tool_call>',tok.decode(retry_ids))
+        self.assertFalse(simulate_steps(edit()+edit(NEXT),'No.',parallel_tool_calls=False)[3])
+        self.assertFalse(simulate_steps(edit()+edit(NEXT),'No.',past=edited()[:-1])[3])
+
+    def test_adjacent_edit_length_limit(self):
+        later=edit(dict(NEXT,newString='candidate '*800))
+        svc,d,t,c,e=simulate_steps(edit()+later,'Finished.')
+        self.assertFalse(c)
+        self.assertFalse(any(x.kind.startswith('tool') for x in e))
+        self.assertNotIn('candidate candidate',tok.decode(svc.engine.passes[1][0]))
+        self.assertLess(d['completion_tokens'],650)
+
+    def test_discarded_suffix_does_not_replace_retry_target(self):
+        self.check_one(simulate_steps(edit()+edit(OTHER),edit(OTHER)),OTHER)
+        self.blocked(simulate_steps(edit()+edit(OTHER),edit()))
+
+    def test_nonstream_endpoint_only_new_edit_returned(self):
+        svc,reply=post_script(['Check.</think>'+edit(),edit(NEXT)],{
+            'tools':PROGRESS_TOOLS,'messages':[dict(role='user',content='Edit files.')]+sequence(),
+            'reasoning_effort':'xhigh','tool_choice':'auto','max_tokens':1500})
+        choice,=reply['choices']
+        self.assertEqual(choice['finish_reason'],'tool_calls')
+        event,=choice['message']['tool_calls']
+        self.assertEqual(event['function']['name'],'edit')
+        self.assertEqual(json.loads(event['function']['arguments']),NEXT)
+        self.assertEqual(svc.engine.closed,2)
+
+    def test_telemetry_contains_no_path_or_args(self):
+        log=io.StringIO()
+        with contextlib.redirect_stdout(log):
+            _,d,_,_,_=simulate_steps(edit(),edit(NEXT))
+        checks=d['loop_guard']['tool_checks']
+        self.assertEqual([(x['tool'],x['relation']) for x in checks],[('edit','history'),('edit','different_file')])
+        output=json.dumps(checks)+log.getvalue()
+        for text in ('Fixture','unit7','the typo','the correction'):
+            self.assertNotIn(text,output)
+        _,d,_,_,_=simulate_steps(edit(),edit())
+        self.assertEqual(d['loop_guard']['tool_checks'][-1]['relation'],'exact_retry')
+
+    def test_real_parser_sse_92k(self):
+        v,r=post_script(['Check.</think>'+edit(),edit(NEXT)],{
+            'stream':True,'stream_options':{'include_usage':True},'tools':PROGRESS_TOOLS,
+            'messages':[dict(role='user',content='Edit files.'+' line'*91500)]+sequence(),
+            'reasoning_effort':'xhigh','tool_choice':'auto','max_tokens':1500})
+        self.assertGreater(r[-1]['usage']['prompt_tokens'],91500)
+        self.assertEqual(len({x['id'] for x in r}),1)
+        choices=[c for x in r for c in x.get("choices",[])]
+        self.assertEqual([c['finish_reason'] for c in choices if c.get('finish_reason')],['tool_calls'])
+        frames=[p for c in choices for p in c['delta'].get('tool_calls',[])]
+        self.assertEqual([p['function']['name'] for p in frames if p.get('id')],['edit'])
+        self.assertEqual(json.loads(''.join(p['function'].get('arguments','') for p in frames)),NEXT)
+        self.assertEqual(v.engine.closed,2)
+        self.assertEqual(len(v.history),1)
+
+class DirectoryStats(unittest.TestCase):
+    def allowed(self,cmd,past):
+        svc,d,t,c,e=simulate_steps(inspect_stats(cmd),'unused',past)
+        self.assertEqual([(x.name,x.arguments) for x in c],[('shell',dict(command=cmd))])
+        self.assertEqual(svc.engine.closed,1)
+        self.assertEqual(d['loop_guard']['actions'],['file_recheck'])
+
+    def blocked(self,cmd,past):
+        svc,d,t,c,e=simulate_steps(inspect_stats(cmd),inspect_stats(cmd),past)
+        self.assertFalse(c)
+        self.assertEqual(d['loop_guard']['tool_resume_outcome'],'blocked_again')
+        self.assertFalse([x for x in e if x.kind.startswith('tool')])
+
+    def test_recount_after_confirmed_creation(self):
+        self.allowed(STATS,sequence())
+        self.blocked(STATS,sequence()+job(STATS,7))
+        self.allowed(STATS,sequence()+job(STATS,7)+created(C,8))
+
+    def test_statistics_variants(self):
+        for cmd in (DETAIL,STATS.replace('; ','\n'),STATS.replace('cd ','Set-Location -LiteralPath '),
+                    STATS.replace('$total','$sum').replace('$len','$size'),
+                    STATS.replace('unit*.md',"'unit*.md'"), STATS.replace('unit*.md','unit?.md'),
+                    STATS.replace("cd 'X:\\Fixture\\book'; ",'').replace('unit*.md',r"'X:\Fixture\book\unit*.md'"),
+                    STATS.split('; "TOTAL')[0]+'; "sum=$total"',
+                    r"(Get-ChildItem 'X:\Fixture\book\unit*.md' -File).Count",
+                    r"cd 'X:\Fixture\book'; (Get-ChildItem unit*.md).Count"):
+            with self.subTest(cmd=cmd): self.allowed(cmd,job(cmd)+created())
+
+    def test_error_unrelated_and_out_of_order_not_changes(self):
+        for p in (created(result='Error: failed'),created(result='Permission denied'),created()[:-1],
+                  created(r'X:\Fixture\book\sub\unit7.md'),created(r'X:\other\unit7.md'),created(r'X:\Fixture\book\unit7.md.bak'),
+                  created(r'X:\Fixture\book\intro.md')):
+            self.blocked(STATS,job(STATS)+p)
+        rows=job(STATS)+created()
+        self.blocked(STATS,rows[:1]+rows[2:]+rows[1:2])
+        rows[-1]['tool_call_id']='orphan'
+        self.blocked(STATS,rows)
+
+    def test_recount_after_edit(self):
+        self.allowed(STATS,job(STATS,0)+edited())
+
+    def test_independent_probe_same_tool(self):
+        svc,d,t,c,e=simulate_steps(inspect_stats(STATS),inspect_stats(STATS2),job(STATS))
+        self.assertEqual([x.arguments for x in c],[dict(command=STATS2)])
+        self.assertEqual(svc.engine.closed,2)
+        self.assertEqual(d['loop_guard']['tool_resume_outcome'],'new_tool')
+
+    def test_unknown_side_effects_do_not_gain_exemptions(self):
+        for cmd in (STATS+'; Add-Content foo x',STATS.replace('Length','Length; Write-Output hi'),
+                    STATS.replace('unit*.md','*.md | Set-Content x'),STATS+' > report',
+                    STATS.replace('unit*.md','../unit*.md'),STATS.replace('unit*.md','$filter'),
+                    STATS.replace('$total = 0','$global:total = 0'),STATS.replace('TOTAL=', '$(Write-Output x)'),
+                    STATS.replace('TOTAL=','$(Get-Content other)'),
+                    STATS.replace('((Get-ChildItem unit*.md)', '((Get-ChildItem other*.md)'),
+                    DETAIL.replace('$_' + '.Name','$_' + '.Name.ToString()'),
+                    STATS.replace('unit*.md','unit*.md -Recurse'),STATS.replace('cd ', 'not-cd ')):
+            with self.subTest(cmd=cmd):
+                self.assertIsNone(L._shell_operation(cmd))
+                self.blocked(cmd,job(cmd)+created())
+
+MULTI = STATS.replace('unit*.md', 'unit*.md,note*.md')
+BUILD = MERGE.replace(GLOB, r"X:\Fixture\book\unit*.md','X:\Fixture\book\note*.md")
+
+
+def progress_rows():
+    rows = job(MULTI)
+    for i in range(6):
+        pair_rows = created(r'X:\Fixture\book\note%d.md' % i, i + 2,
+                            [dict(type="text", text="Created file successfully: note.md")])
+        if i % 2:
+            rows[-2]['tool_calls'] += pair_rows[0]['tool_calls']
+            rows.append(pair_rows[1])
+        else:
+            rows += pair_rows
+    return rows
+
+
+class ProgressTests(unittest.TestCase):
+    def step(self, past, first=MULTI, second=BUILD, expected=None, passes=1, **opts):
+        svc, d, t, calls, events = simulate_steps(inspect_stats(first), inspect_stats(second), past, **opts)
+        self.assertEqual(svc.engine.closed, passes)
+        self.assertEqual([x.arguments for x in calls], [] if expected is None else [dict(command=expected)])
+        self.assertEqual([e.kind for e in events if e.kind.startswith('tool')],
+                         ['tool_start','tool_args','tool_call'] if expected else [])
+        if expected:
+            self.assertFalse(d['loop_guard']['stop'])
+            self.assertNotIn('Strata', t)
+        else:
+            self.assertEqual(d['loop_guard']['tool_resume_outcome'], 'blocked_again')
+        return d['loop_guard']
+
+    def test_six_writes_then_count_merge_and_check(self):
+        past = progress_rows()
+        for level in ('xhigh','off'):
+            self.assertIn('file_recheck', self.step(past, expected=MULTI, level=level)['actions'])
+        past += job(MULTI, 8)
+        g = self.step(past, expected=BUILD, passes=2)
+        self.assertEqual(g['tool_checks'][-1]['relation'], 'new_build')
+        past += job(BUILD, 9)
+        self.step(past, passes=2)
+        self.step(past + created(B, 10), first=BUILD, expected=BUILD)
+        self.step(past + created(B, 10) + job(BUILD, 11), first=BUILD, passes=2)
+
+    def test_every_member_can_invalidate(self):
+        for count in (2,3,8,16,64):
+            globs = ['vol%d-*.md' % i for i in range(count)]
+            cmd = STATS.replace('unit*.md', ', '.join(globs))
+            op = L._shell_operation(cmd)
+            for i in range(count):
+                self.assertTrue(op.uses(r'x:\fixture\book\vol%d-a.md' % i))
+            self.assertFalse(op.uses(r'x:\fixture\book\sub\vol0-a.md'))
+            self.assertFalse(op.uses(r'x:\fixture\book\vol0-a.txt'))
+
+    def test_quoted_and_absolute_lists(self):
+        for spec in ["-Path 'first,part*.md', note*.md -File",
+                     r"""'X:/Fixture/book/part*.md', "X:\Fixture\book\note?.md" """.strip(),
+                     "-LiteralPath 'part.md', 'note1.md'", "'章节*.md',note*.md"]:
+            cmd = STATS.replace('unit*.md', spec)
+            self.step(job(cmd)+created(r'X:\Fixture\book\note1.md'), first=cmd, expected=cmd)
+        self.assertFalse(L._shell_operation(STATS.replace('unit*.md', "'a,b*.md',note*.md"))
+                         .uses(r'x:\fixture\book\b1.md'))
+
+    def test_malformed_or_dynamic_never_unlocks(self):
+        for spec in ['unit*.md,', ',note*.md', 'unit*.md,,note*.md', 'unit*.md,../x',
+                     'unit*.md,$env:x','unit*.md,-Recurse','-LiteralPath unit*.md,note*.md',
+                     'unit*.md,*.md > out', 'unit*.md,*.md; Get-Item x',
+                     "unit*.md,'$(Get-Item x)'", ','.join(['x']*65)]:
+            self.assertIsNone(L._shell_operation(STATS.replace('unit*.md', spec)), spec)
+        self.assertIsNone(L._shell_operation(MULTI.replace('note*.md','other*.md',1)))
+
+    def test_new_target_only(self):
+        for past in (job(MULTI)[:-1], job(MULTI)+created(OUTPUT),
+                     job(MULTI)+created(OUTPUT)[:-1], job(MULTI)+job(BUILD,2)[:-1],
+                     job(MULTI)+job(BUILD,2), job(MULTI)+job(BUILD.replace('orig=', 'old='),2)):
+            self.step(past, passes=2)
+        for other in (MULTI, MULTI.replace('unit*.md,note*.md','note*.md,unit*.md'),
+                      BUILD+'; Add-Content x y', BUILD.replace(OUTPUT,r'X:\Fixture\book\note-out.md'),
+                      BUILD.replace('WriteAllText','AppendAllText')):
+            self.step(job(MULTI), second=other, passes=2)
+        self.step(job(MULTI), second='Write-Output 123',expected='Write-Output 123',passes=2)
+
+    def test_related_confirmed_changes_only(self):
+        for rows in (created(result='Error: failed'), created(result='Success: no changes'),
+                     created()[:-1], created(r'X:\other\unit1.md'), created(r'X:\Fixture\book\intro.md')):
+            self.step(job(MULTI)+rows, second=MULTI, passes=2)
+        rows = job(MULTI) + created()
+        rows[-1]['tool_call_id'] = 'unmatched'
+        self.step(rows, second=MULTI, passes=2)
+
+    def test_parallel_tail(self):
+        for tail in (BUILD, STATS2):
+            svc,d,t,c,e = simulate_steps(inspect_stats(MULTI)+inspect_stats(tail), 'unused', job(MULTI))
+            self.assertEqual([x.arguments for x in c], [dict(command=tail)])
+            self.assertEqual(svc.engine.closed, 1)
+        for tail in (BUILD+'; Write-Output 1', MULTI):
+            self.assertFalse(simulate_steps(inspect_stats(MULTI)+inspect_stats(tail),'Done.',job(MULTI))[3])
+
+    def test_retry_alias_cannot_bypass_duplicate_protection(self):
+        for next_cmd in (MULTI, MULTI + '; Add-Content x y', BUILD):
+            svc,d,t,c,e=simulate_steps(inspect_stats(MULTI),call('powershell', command=next_cmd),
+                                 job(MULTI),tools=PROGRESS_TOOLS + [tool('powershell',('command',))])
+            self.assertEqual([x.name for x in c], ['powershell'] if next_cmd==BUILD else [])
+
+    def test_relative_build(self):
+        build = (r"cd 'X:\Fixture\book'; " +
+                 BUILD.replace(r"'X:\Fixture\book\unit*.md','X:\Fixture\book\note*.md'", 'unit*.md,note*.md'))
+        self.step(job(build)+created(B), first=build, expected=build)
+        self.step(job(build)+created(B)+job(build,3), first=build, second=build, passes=2)
+
+    def test_long_http(self):
+        for stream in (True, False):
+            for rows, expected, passes in [(progress_rows(),MULTI,1),(job(MULTI),BUILD,2)]:
+                svc, reply = post_script(['Check.</think>'+inspect_stats(MULTI),inspect_stats(BUILD)], {
+                    'stream':stream,'stream_options':{'include_usage':True},'tools':PROGRESS_TOOLS,
+                    'messages':[dict(role='user',content='Check.'+' line'*127500)]+rows,
+                    'reasoning_effort':'xhigh','tool_choice':'auto','max_tokens':1500})
+                self.assertEqual(svc.engine.closed,passes)
+                self.assertEqual(len(svc.history),1)
+                if stream:
+                    self.assertGreater(reply[-1]['usage']['prompt_tokens'],127500)
+                    choices = [c for x in reply for c in x.get('choices',[])]
+                    self.assertEqual([c['finish_reason'] for c in choices if c.get('finish_reason')],['tool_calls'])
+                    frames = [f for c in choices for f in c['delta'].get('tool_calls',[])]
+                    self.assertEqual([p['function']['name'] for p in frames if p.get('id')],['shell'])
+                    args = ''.join(p['function'].get('arguments','') for p in frames)
+                else:
+                    choice, = reply['choices']
+                    self.assertEqual(choice['finish_reason'],'tool_calls')
+                    event, = choice['message']['tool_calls']
+                    args = event['function']['arguments']
+                self.assertEqual(json.loads(args),dict(command=expected))
+
+
+ORDERED = ("$parts = @('unit6', 'note1', 'unit7');" + MERGE.split(';',1)[1]).replace(
+    '$_.FullName',r'"X:\Fixture\book\$_.md"')
+
+
+class WorkflowTests(unittest.TestCase):
+    def test_ordered_no_execution(self):
+        for cmd in [ORDERED,
+                    (r"cd 'X:\Fixture\book'; " + ORDERED.replace('X:\\Fixture\\book\\$_', '$PWD\\$_')),
+                    ORDERED.replace("@('unit6', 'note1', 'unit7')",
+                                    r"@('X:\Fixture\book\unit6.md', 'X:\Fixture\book\unit7.md')").replace(
+                                        r'"X:\Fixture\book\$_.md"','$_')]:
+            op = L._shell_operation(cmd)
+            self.assertTrue(op.uses(A.lower()))
+            self.assertTrue(op.uses(B.lower()))
+            self.assertFalse(op.uses(C.lower()))
+            for rows, count in [(job(MULTI),1), (job(cmd)+created(B),1), (job(cmd)+created(C),0),
+                                (job(cmd)+created(B)+job(cmd,3),0)]:
+                first=MULTI if rows==job(MULTI) else cmd
+                out=simulate_steps(inspect_stats(first),inspect_stats(cmd),rows)
+                self.assertEqual([x.arguments for x in out[3]], [dict(command=cmd)]*count)
+
+    def test_no_replay_non_literal_order(self):
+        for cmd in [ORDERED.replace('unit6',s) for s in ('../secret', 'x*', '$env:T','$(Get-Date)','a/b')]+[
+                ORDERED.replace('unit6', 'unit6; Set-Content x y'),
+                ORDERED.replace('unit7', 'unit7"'),
+                ORDERED.replace('$_.md','$env:T'),ORDERED.replace('$_.md','$_.md$y'),
+                ORDERED.replace(OUTPUT,B),ORDERED+'; Get-Date', 'Get-Date; '+ORDERED]:
+            self.assertIsNone(L._shell_operation(cmd),cmd[:80])
+
+    def test_parallel_new_file_after_completed_write(self):
+        a=call('write',path=B,content='the typo')
+        b=call('write',path=C,content='new')
+        for first,retry,passes in [(a+b,'unused',1),(a,a+b,2)]:
+            svc,d,t,c,e=simulate_steps(first,retry,created())
+            self.assertEqual(svc.engine.closed,passes)
+            self.assertEqual([x.arguments for x in c],[dict(path=C,content='new')])
+            self.assertEqual(sum(x.kind=='tool_start' for x in e),1)
+        for rows,tail in [(created()[:-1], b),
+                          (created(),call('write',path=B,content='new')),
+                          (created()+created(C,3),b),(created(),a)]:
+            self.assertFalse(simulate_steps(a+tail,'Done.',rows)[3])
+        self.assertFalse(simulate_steps(a+b,'Done.',created(),parallel_tool_calls=False)[3])
+
+    def test_long_new_file_survives_short_read_limit(self):
+        first=call('write',path=B,content='the typo')
+        body=' '.join('test%d'%i for i in range(1100))
+        tail=call('write',path=C,content=body)
+        svc,d,t,c,e=simulate_steps(first+tail,'unused',created())
+        self.assertGreater(d['completion_tokens'],2000)
+        self.assertEqual([x.arguments for x in c],[dict(path=C,content=body)])
+        self.assertEqual(svc.engine.closed,1)
+        self.assertEqual(sum(x.kind=='tool_start' for x in e),1)
+
+    def test_diagnostics_data_minimization(self):
+        svc,d,t,c,e=simulate_steps(inspect_stats(MULTI),inspect_stats(ORDERED),job(MULTI))
+        checks=d['loop_guard']['tool_checks']
+        self.assertEqual([(v['operation'],v['inputs']) for v in checks],
+                         [('directory_lengths',2),('build',3)])
+        for value in ('Fixture','unit6','note1','md','Get-Content'):
+            self.assertNotIn(value,json.dumps(checks))
+
+    def test_second_pass_duplicate_then_read(self):
+        a,b=call('read',path=A),call('read',path=B)
+        rows=pair('read',dict(path=A),1,'x')+pair('read',dict(path=A),2,'x')
+        svc,d,t,c,e=simulate_steps(a,a+b,rows)
+        self.assertEqual([x.arguments for x in c],[dict(path=B)])
+        self.assertEqual(svc.engine.closed,2)
+        self.assertEqual(sum(x.kind=='tool_start' for x in e),1)
+
+
+    def test_partial_write_never_delivered_on_cancel_or_limit(self):
+        def early_exit(v, cancel, ids):
+            execute=v.engine.generate
+            def generate(*a,**kw):
+                for idx, token in enumerate(execute(*a,**kw)):
+                    if idx == 950:
+                        cancel.set()
+                    yield token
+            v.engine.generate=generate
+        a=call('write',path=B,content='the typo')
+        tail=call('write',path=C,content=' '.join('test%d'%i for i in range(1100)))
+        for limit,configure in [(1400,None),(5000,early_exit)]:
+            svc,d,t,c,e=run([a+tail,'unused'],past=created(),limit=limit,opts={'tools':PROGRESS_TOOLS},configure=configure)
+            self.assertFalse(c)
+            self.assertFalse([x for x in e if x.kind.startswith('tool')])
+            self.assertEqual(d['finish'],'cancel' if configure else 'stop')
+            self.assertEqual(svc.engine.closed,1)
+            self.assertFalse(svc.status['busy'])
+
+    def test_long_file_duplicate_and_fresh_in_batch(self):
+        a=call('write',path=B,content='the typo')
+        b=call('write',path=C,content=' '.join('test%d'%i for i in range(1100)))
+        for payload in (a+a+b,a+b+b):
+            svc,d,t,c,e=simulate_steps(payload,'unused',created())
+            self.assertEqual([x.arguments['path'] for x in c],[C])
+            self.assertEqual(sum(x.kind=='tool_start' for x in e),1)
+            self.assertEqual(svc.engine.closed,1)
+
+    def test_progress_matrix(self):
+        from itertools import product
+        from types import SimpleNamespace
+        for cmd,path,result,mode in product((MULTI, BUILD, ORDERED), (A,B,C,r'X:\Fixture\book\note1.md',
+                r'X:\Fixture\book\note2.md',r'X:\Fixture\book\sub\unit6.md',r'X:\Fixture\else\unit7.md',
+                r'X:\Fixture\book\index.txt'),('success','error','missing','mismatch'),('write','edit')):
+            edited_rows=created(path) if mode=='write' else edited(2,dict(EDIT,path=path))
+            if result=='error':
+                edited_rows[-1]['is_error']=True
+            elif result=='missing':
+                edited_rows.pop()
+            elif result=='mismatch':
+                edited_rows[-1]['tool_call_id']='different'
+            past=[dict(role='user',content='Test')]+job(cmd)+edited_rows
+            guard=L.Guard(P,L.history(past,8,keep_writes=True),{})
+            args=dict(command=cmd)
+            expected=(result=='success' and (path in (A,B,r'X:\Fixture\book\note1.md') or
+                      (cmd!=ORDERED and path in (C,r'X:\Fixture\book\note2.md'))))
+            blocked=guard._duplicate_reason(SimpleNamespace(name='shell',arguments=args),L.key_for('shell',args))
+            self.assertEqual(not blocked,expected,(cmd,path,result,mode))
+
+
+INLINE = MULTI.replace('$len = (Get-Content $_.FullName -Raw).Length; $total += $len',
+                       '$total += (Get-Content $_.FullName -Raw).Length')
+SHORT = INLINE.split(' FILES=')[0]+'"'
+OPAQUE = 'Get-Date -Format yyyy'
+OTHER_QUERY = "Get-TimeZone | Select-Object -ExpandProperty Id"
+QUERY = (r"cd 'X:\Fixture\book'; Get-ChildItem unit*.md,note*.md | "
+         r"ForEach-Object { (Get-Content $_.FullName -Raw).Length } | Measure-Object -Sum")
+
+
+class Recovery(unittest.TestCase):
+    def check(self, old, new, past, expected, passes=2, level='xhigh', alias=False):
+        name='powershell' if alias else 'shell'
+        svc,d,t,c,e=simulate_steps(inspect_stats(old),call(name,command=new),past,level=level,
+                             tools=PROGRESS_TOOLS+[tool('powershell',('command',))])
+        self.assertEqual(svc.engine.closed,passes)
+        self.assertEqual([(x.name,x.arguments) for x in c],
+                         [] if expected is None else [(name if passes==2 else 'shell',dict(command=expected))])
+        self.assertEqual([x.kind for x in e if x.kind.startswith('tool')],
+                         [] if expected is None else ['tool_start','tool_args','tool_call'])
+        if expected is not None:
+            self.assertFalse(d['loop_guard']['stop'])
+            self.assertNotIn("Strata",t)
+        else:
+            self.assertEqual(d['loop_guard']['tool_resume_outcome'],'blocked_again')
+        return d['loop_guard']
+
+    def test_inline_after_two_writes_and_one_use(self):
+        for cmd in (INLINE, SHORT, INLINE.replace('; ', '\n'), INLINE.replace('$total','$counter')):
+            history=job(cmd)+created(A,2)+created(B,3)
+            for level in ('xhigh','off'):
+                g=self.check(cmd,OTHER_QUERY,history,cmd,1,level)
+                self.assertEqual(g['actions'],['file_recheck'])
+            self.check(cmd,cmd,history+job(cmd,4),None)
+            self.check(cmd,BUILD,history+job(cmd,4),BUILD)
+
+    def test_formula_independent_recheck(self):
+        for cmd in (QUERY, QUERY.replace('Measure-Object -Sum','Sort-Object -Descending'),
+                    QUERY.split(' | ')[0]+' | Measure-Object -Property Length -Sum',
+                    QUERY.replace('Get-Content $_.FullName -Raw','Get-Content -Raw $_.FullName')):
+            self.check(cmd,cmd,job(cmd)+created(),cmd,1)
+            self.check(cmd,cmd,job(cmd)+created(r'X:\Else\unit7.md'),None)
+            self.check(cmd,cmd,job(cmd)+created(result='Error: denied'),None)
+            self.check(cmd,cmd,job(cmd)+created()[:-1],None)
+
+    def test_fresh_unrecognized_commands_go_through_normal_dedup(self):
+        for before in (OPAQUE,INLINE):
+            for alias in (False,True):
+                g=self.check(before,OTHER_QUERY,job(before),OTHER_QUERY,alias=alias)
+                self.assertEqual(g['tool_checks'][-1]['decision'],'allowed')
+                self.check(before,OTHER_QUERY,job(before)+job(OTHER_QUERY,2),None,alias=alias)
+                self.check(before,OTHER_QUERY,job(before)+job(OTHER_QUERY,2)[:-1],None,alias=alias)
+
+    def test_exact_alias_or_embedded_replay(self):
+        for cmd in (OPAQUE,INLINE):
+            for replay in (cmd, '  '+cmd+' ',cmd+'; Get-Date',cmd+' | Out-String'):
+                self.check(cmd,replay,job(cmd),None,alias=True)
+        self.check('Get-Date -Format y','Get-Date -Format yyyy',job('Get-Date -Format y'),OPAQUE)
+
+    def test_dont_expire_mutations_by_progress(self):
+        for suffix in ('; Remove-Item junk', '; Add-Content log x', ' > other',
+                       '; Start-Process arbitrary', '; $env:X = 1', '; unknown-tool'):
+            for cmd in (QUERY+suffix, INLINE+suffix):
+                self.assertIsNone(L._shell_operation(cmd))
+                self.check(cmd,cmd,job(cmd)+created(),None)
+        for cmd in ('Add-Content log x','Set-Content log y','Remove-Item note',
+                    'Get-Date > out','Start-Process anything'):
+            self.check(OPAQUE,cmd,job(OPAQUE),None)
+
+    def test_same_call_on_first_pass_alias(self):
+        old=job(OPAQUE)
+        old[0]['tool_calls'][0]['function']['name']=old[1]['name']='powershell'
+        self.check(OPAQUE,OTHER_QUERY,old,OTHER_QUERY)
+
+    def test_query_tail_uses_the_same_rule(self):
+        for cmd in (OTHER_QUERY, INLINE+'; Get-Date', 'Get-Date; '+INLINE, INLINE+'\nGet-Date', INLINE):
+            svc,d,t,c,e=simulate_steps(inspect_stats(INLINE)+inspect_stats(cmd),'Done.',job(INLINE))
+            self.assertEqual([x.arguments for x in c],[dict(command=cmd)] if cmd==OTHER_QUERY else [])
+
+    def test_pending_and_unknown_side_effects(self):
+        self.check(OPAQUE,OTHER_QUERY,job(OPAQUE)[:-1],None)
+        self.check(BUILD,OTHER_QUERY,job(BUILD),None)
+        self.check(INLINE,BUILD,job(INLINE)+job(BUILD,2),None)
+
+    def test_133k_stream_and_nonstream_once(self):
+        for stream in (False,True):
+            for first,past,expected,count in [(INLINE,job(INLINE)+created(A,2)+created(B,3),INLINE,1),
+                                               (OPAQUE,job(OPAQUE),OTHER_QUERY,2)]:
+                svc,response=post_script(['Check.</think>'+inspect_stats(first),inspect_stats(OTHER_QUERY)],{
+                    'stream':stream,'stream_options':{'include_usage':True},'tools':PROGRESS_TOOLS,
+                    'messages':[dict(role='user',content='Count.'+' line'*132900)]+past,
+                    'reasoning_effort':'xhigh','tool_choice':'auto','max_tokens':1600})
+                self.assertEqual(svc.engine.closed,count)
+                self.assertEqual(len(svc.history),1)
+                if stream:
+                    self.assertGreater(response[-1]['usage']['prompt_tokens'],132900)
+                    choices=[c for x in response for c in x.get('choices',[])]
+                    self.assertEqual([c['finish_reason'] for c in choices if c.get('finish_reason')],['tool_calls'])
+                    frames=[f for c in choices for f in c['delta'].get('tool_calls',[])]
+                    self.assertEqual([f['function']['name'] for f in frames if f.get('id')],['shell'])
+                    args=''.join(f['function'].get('arguments','') for f in frames)
+                else:
+                    choice,=response['choices']
+                    self.assertEqual(choice['finish_reason'],'tool_calls')
+                    event,=choice['message']['tool_calls']
+                    args=event['function']['arguments']
+                self.assertEqual(json.loads(args),{'command':expected})
+
+
+OLD = "[Strata 无法确认续答命令是否会重复写入，未转交执行，已停止重试。]"
+def past():
+    return [dict(role="assistant",content="Fixture-K.\n\n"+OLD),dict(role="user",content="继续任务")]
+
+class History(unittest.TestCase):
+    def test_tool_flow(self):
+        h = past()*3 + prior("read",dict(path="fixture.md"),result="NEED=1")
+        orig = deepcopy(h)
+        svc,d,t,c,_ = run("Done.</think>"+call(),level="xhigh",past=h,budget=12000)
+        prompt = tok.decode(svc.engine.passes[0][0])
+        self.assertNotIn(OLD,prompt)
+        self.assertEqual(prompt.count("Fixture-K."),3)
+        self.assertIn("NEED=1",prompt)
+        self.assertEqual(h,orig)
+        self.assertEqual(d["loop_guard"]["filtered_notices"],3)
+        self.assertEqual(d["loop_guard"]["actions"],[])
+        self.assertEqual([x.name for x in c],["write"])
+
+    def test_long_stream(self):
+        h = past()+prior("read",dict(path="fixture.md"),result=" sample"*134000)
+        svc,frames = run(call(),past=h,stream=True)
+        ids=svc.engine.passes[0][0]
+        self.assertGreater(len(ids),133990)
+        self.assertNotIn(OLD,tok.decode(ids))
+        self.assertEqual([x["choices"][0]["finish_reason"] for x in frames if x["choices"] and x["choices"][0].get("finish_reason")],["tool_calls"])
+
+    def test_real_duplicate_still_guarded(self):
+        svc,d,t,c,_=run([call(),call()],past=past()+prior())
+        self.assertFalse(c)
+        self.assertEqual(d["loop_guard"]["filtered_notices"],1)
+        self.assertEqual(d["loop_guard"]["stop"],"duplicate_tool")
+        self.assertEqual(d["loop_guard"]["tool_resumes"],1)
+        self.assertIn(L.EXACT_RETRY_NOTE,t)
+        for ids,_,_ in svc.engine.passes:
+            self.assertNotIn(OLD,tok.decode(ids))
+
+    def test_registered_only(self):
+        for text in L.TOOL_NOTICES:
+            self.assertEqual(L._strip_tool_footer(text),("",1))
+            self.assertEqual(L._strip_tool_footer("a\r\n\r\n"+text+"\r\n"+OLD+"  \n"),("a",2))
+        for text in ["Note "+OLD,"    "+OLD,"> "+OLD,OLD+"\nmore","[Strata CUSTOM]", "~~~py\n"+OLD,"\x60\x60\x60\n"+OLD, 3, None]:
+            self.assertEqual(L._strip_tool_footer(text),(text,0))
+
+    def test_roles_and_images(self):
+        data=[dict(role=r,content=OLD) for r in ("user","system","tool","developer")]
+        data+=[dict(role="assistant",content=[dict(type="image",source="X"),dict(type="text",text="OK\n\n"+OLD)],reasoning_content=OLD,tool_calls=[dict(arguments=OLD)])]
+        data+=past()+[dict(role="assistant",content=OLD)]
+        original=deepcopy(data)
+        rendered=data.copy()
+        self.assertEqual(L._filter_past_notices(rendered),2)
+        self.assertEqual(L._filter_past_notices(rendered),0)
+        self.assertEqual(data,original)
+        original[4]["content"][-1]["text"]="OK"
+        original[5]["content"]="Fixture-K."
+        self.assertEqual(rendered,original)
+
+    def test_projection(self):
+        raw=past()
+        raw[0]["content"]=[{"type":"text","text":"OK\n\n"+OLD[:9]},{"type":"text","text":OLD[9:]}]
+        req=dict(messages=raw,tools=[definition("write")])
+        msgs,*_=openai_to_messages(req)
+        cancel=threading.Event()
+        P.prepare(msgs,cancel,req)
+        self.assertEqual(msgs[0]["content"],"OK")
+        self.assertEqual(cancel._qwen_filtered_notices,1)
+        self.assertEqual(raw[0]["content"][1]["text"],OLD[9:])
+        P.prepare(msgs,cancel,req)
+        self.assertEqual(cancel._qwen_filtered_notices,0)
+
+    def test_disabled_and_raw(self):
+        for p,tools,alias in [(P,[],False),(P,[definition("read")],True),(replace(P,enabled=False),[definition("read")],False),(replace(P,tool_dedup=False),[definition("read")],False)]:
+            raw=past()
+            msgs=raw if alias else raw.copy()
+            p.prepare(msgs,threading.Event(),dict(messages=raw,tools=tools))
+            self.assertEqual(msgs,past())
+            self.assertEqual(raw,past())
+
+
+class FileList(unittest.TestCase):
+    def allow(self, past, cmd, passes=1, first=None):
+        svc,d,t,c,e=simulate(past,first or cmd,call('shell',command=cmd))
+        self.assertEqual(svc.engine.closed,passes)
+        self.assertEqual([x.arguments for x in c],[dict(command=cmd)])
+        self.assertEqual([x.kind for x in e if x.kind.startswith('tool')],['tool_start','tool_args','tool_call'])
+        self.assertNotIn("Strata",t)
+        self.assertIn('file_recheck',d['loop_guard']['actions'])
+
+    def block(self,past,cmd,retry=None):
+        svc,d,t,c,e=simulate(past,cmd,call('shell',command=retry or cmd))
+        self.assertEqual(c,[])
+        self.assertFalse(any(x.kind.startswith('tool') for x in e))
+        self.assertEqual(d['loop_guard']['stop'],'duplicate_tool')
+
+    def test_flow_with_same_count_and_merge(self):
+        h=job(arr.TALLY,1)+job(arr.BUILD,2)+change(arr.UNIT,3)
+        self.allow(h,arr.TALLY)
+        self.allow(h,arr.BUILD)
+        self.allow(h+job(arr.TALLY,4),arr.BUILD)
+        self.block(h+job(arr.BUILD,5),arr.BUILD)
+        self.allow(h+job(arr.BUILD,5)+change(arr.UNIT,6),arr.BUILD)
+
+    def test_retry_after_repeated_count(self):
+        self.allow(job(arr.BUILD,1)+change(arr.UNIT,2)+job(arr.TALLY,3),arr.BUILD,2,arr.TALLY)
+
+    def test_all_inputs(self):
+        for cmd in (arr.TALLY,arr.SHORT,arr.BUILD,arr.LONG,arr.DETAIL):
+            job_info=L._shell_operation(cmd)
+            self.assertTrue(job_info)
+            self.assertEqual(len(job_info.source),15+(cmd==arr.DETAIL))
+            for leaf in arr.LEAVES:
+                self.assertTrue(job_info.uses(L._target(arr.ROOT+'\\'+leaf+'.md')))
+            self.allow(job(cmd,1)+change(arr.UNIT,2),cmd)
+            self.block(job(cmd,1)+change(arr.ROOT+'\\sub\\unit03.md',2),cmd)
+            self.block(job(cmd,1)+change(arr.UNIT,2)+job(cmd,3),cmd)
+
+    def test_alternate_variable_names_and_paths(self):
+        for cmd in (arr.BUILD.replace('$sb','$buffer').replace('$dir','$folder').replace('$files','$names'),
+                    arr.BUILD.replace('; ','\r\n'),arr.BUILD.replace('$f.md','$f.MD'),
+                    arr.BUILD.replace('New-Object System.Text.StringBuilder','[Text.StringBuilder]::new()'),
+                    arr.BUILD.replace(arr.SAVE,'$result=$sb.ToString(); '+arr.SAVE.replace('$sb.ToString()','$result')),
+                    arr.BUILD.replace(arr.SAVE,"$to='"+arr.DEST+"'; "+arr.SAVE.replace("'"+arr.DEST+"'","$to")),
+                    arr.BUILD.replace('[IO.File]', '[System.IO.File]').replace('UTF8Encoding $true','UTF8Encoding $false'),
+                    arr.BUILD.replace(arr.HEADER,arr.HEADER.split('; ')[1]+'; ')):
+            self.allow(job(cmd)+change(arr.UNIT,2),cmd)
+
+    def test_unsupported_operations(self):
+        for cmd in (arr.BUILD+'; Add-Content other data',arr.BUILD+'; '+arr.SAVE, arr.BUILD.replace('unit03','../unit03'),
+                arr.BUILD.replace('unit03','unit02'), arr.BUILD.replace('unit03','*'), arr.BUILD.replace('unit03','$(Get-Date)'),
+                arr.BUILD.replace(arr.DEST,arr.UNIT),arr.BUILD.replace('$f.md','$x.md'), arr.BUILD.replace('$dir\\','$other\\'),
+                arr.BUILD.replace('$t.TrimEnd','$wrong.TrimEnd'),arr.BUILD.replace('$sb.Append','$x.Append'),
+                arr.BUILD.replace('$sb.ToString()','$sb2.ToString()'),arr.BUILD.replace('$raw.Length','$x.Length'),
+                arr.BUILD.replace('$raw.Length','$raw.Length); Add-Content more DATA; $('),
+                arr.BUILD.replace('SHORT by ','SHORT by $(Get-Date) '), arr.BUILD.replace(arr.READ,'(Get-Content other)'),
+                arr.BUILD.replace('foreach','Invoke-Expression; foreach'), arr.BUILD.replace('TrimEnd','Replace'),
+                arr.BUILD.replace('$files=@(', '$files=@($dynamic,'), arr.BUILD.replace('StringBuilder','SomethingElse'),
+                arr.BUILD.replace('UTF8Encoding $true','UTF8Encoding $flag'),
+                arr.BUILD.replace(arr.REPORT,arr.REPORT.replace(arr.DEST,arr.UNIT)), arr.TALLY.replace('$sum+=$t.Length','$sum+=$x.Length'),
+                arr.DETAIL.replace('$info.Length','$z.Length'), arr.DETAIL.replace('*.md','..\\*.md'),
+                arr.LONG.replace('$_.Line','Set-Content other'),arr.LONG.replace('$lines |','$other |'),
+                arr.TALLY.replace('702-$sum','702-$(Set-Content other)'),
+                arr.BUILD.replace('$t=', '$dir=').replace('$t.TrimEnd','$dir.TrimEnd'),
+                arr.SHORT.replace('+=','='),arr.SHORT.replace('.Length','.Value'),arr.BUILD+' '*8300):
+            self.assertIsNone(L._shell_operation(cmd),cmd[:30])
+
+    def test_protect_other_writes(self):
+        for cmd in (arr.BUILD+'; Add-Content some.txt x',arr.BUILD.replace(arr.DEST,arr.UNIT),arr.BUILD.replace('unit03','unit03xyz')):
+            self.block(job(cmd)+change(arr.UNIT),cmd)
+        self.block(job(arr.BUILD)+change(arr.DEST),arr.BUILD)
+        self.block(job(arr.BUILD)+change(arr.UNIT)+change(arr.DEST,3),arr.BUILD)
+        self.block(job(arr.BUILD),arr.BUILD,arr.BUILD.replace('target:', 'goal:'))
+
+    def test_failed_pending_and_overlapping_edits(self):
+        for h in (change(arr.UNIT,result='Error: missing'), change(arr.UNIT,result='Edited (0 replacements)'),
+                  change(arr.UNIT)[:1],change(arr.UNIT,result='unchanged'),change(arr.UNIT,result='denied')):
+            self.block(job(arr.BUILD)+h,arr.BUILD)
+        self.block(job(arr.BUILD)[:1]+change(arr.UNIT)+job(arr.BUILD)[1:],arr.BUILD)
+        self.block(job(arr.BUILD)[:1]+change(arr.UNIT),arr.BUILD)
+        self.block(job(arr.BUILD)+change(arr.UNIT)[:1]+job(arr.BUILD,4)+change(arr.UNIT)[1:],arr.BUILD)
+
+    def test_same_turn_duplicate(self):
+        svc,d,t,c,e=run([call('shell',command=arr.BUILD)*2],past=job(arr.BUILD)+change(arr.UNIT),opts={'tools':TOOLS})
+        self.assertEqual(len(c),1)
+        self.assertTrue('same_response' in d['loop_guard']['block_reasons'])
+
+    def test_streaming_and_nonstreaming(self):
+        for level in ('off','xhigh'):
+            for stream in (False,True):
+                past=job(arr.TALLY,1)+job(arr.BUILD,2)+change(arr.UNIT,3)
+                v,r=post_script([('Ready.</think>' if level=='xhigh' else '')+call('shell',command=arr.BUILD)],dict(
+                      stream=stream,tools=TOOLS,messages=[dict(role='user',content='Synthetic test. '*10000)]+past,
+                      reasoning_effort=level,tool_choice='auto'))
+                if stream:
+                    choices=[x['choices'][0] for x in r if x.get('choices')]
+                    self.assertEqual([x['finish_reason'] for x in choices if x['finish_reason']],['tool_calls'])
+                    parts=[p for c in choices for p in c['delta'].get('tool_calls',[])]
+                else:
+                    self.assertEqual(r['choices'][0]['finish_reason'],'tool_calls')
+                    parts=r['choices'][0]['message']['tool_calls']
+                self.assertEqual([p['function']['name'] for p in parts if p.get('id')],['shell'])
+                self.assertEqual(json.loads(''.join(p['function'].get('arguments','') for p in parts)),{'command':arr.BUILD})
 
 
 if __name__=='__main__':unittest.main(verbosity=2)

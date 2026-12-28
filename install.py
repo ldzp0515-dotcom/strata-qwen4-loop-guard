@@ -14,7 +14,7 @@ from strata_loop_guard import Policy
 HERE = Path(__file__).resolve().parent
 VERSION = "0.1.96"
 SOURCE = "strata_loop_guard.py"
-MODULE = "strata_loop_guard_v5.py"
+MODULE = "strata_loop_guard_v711.py"
 CONFIG = "qwen-loop-guard.json"
 NOTICES = {
     "LICENSE": "qwen-loop-guard.LICENSE",
@@ -78,15 +78,23 @@ def patched_server(raw: bytes) -> bytes:
 def legacy_hook(modified: bytes) -> bytes:
     """Reconstruct the public v4 and v4.0.1 hook without importing old code."""
     for new, old in (
-        (b"Revision 2 is the server hook ABI. Use a separate module for V5.",
+        (b"Revision 2 is the server hook ABI. Use a separate module for V7.1.1.",
          b"Revision 2 is the server hook ABI. The policy implements guard V4."),
-        (b"from serve.strata_loop_guard_v5 import Policy as _LoopGuardPolicy",
+        (b"from serve.strata_loop_guard_v711 import Policy as _LoopGuardPolicy",
          b"from serve.strata_loop_guard import Policy as _LoopGuardPolicy"),
     ):
         if modified.count(new) != 1:
             raise ValueError("Unexpected guard hook layout")
         modified = modified.replace(new, old)
     return modified
+
+
+def v5_hook(modified: bytes) -> bytes:
+    """Reconstruct the public V5 hook without loading its module."""
+    old = legacy_hook(modified)
+    return (old.replace(b"The policy implements guard V4.", b"Use a separate module for V5.")
+               .replace(b"from serve.strata_loop_guard import Policy as _LoopGuardPolicy",
+                        b"from serve.strata_loop_guard_v5 import Policy as _LoopGuardPolicy"))
 
 
 def check_path(path: Path) -> None:
@@ -106,7 +114,7 @@ def create(path: Path, data: bytes) -> None:
 def replace_server(path: Path, expected: bytes, data: bytes) -> None:
     # Stage on the same volume. A failed/interrupted install never silently
     # overwrites a leftover staging file or an independently updated server.
-    pending = path.with_name(path.name + ".loop-guard-v5.pending")
+    pending = path.with_name(path.name + ".loop-guard-v7.1.1.pending")
     check_path(pending)
     if path.read_bytes() != expected:
         raise ValueError("server.py changed during preflight")
@@ -142,18 +150,25 @@ def run(control: Path, mode: str) -> str:
     folder = control / "serve"
     server = folder / "server.py"
     legacy_backup = folder / "server.py.before-loop-guard-v4"
-    backup = folder / "server.py.before-loop-guard-v5"
+    backup = folder / "server.py.before-loop-guard-v7.1.1"
     module, config = folder / MODULE, folder / CONFIG
-    for path in (server, backup, legacy_backup):
+    v5_backup = folder / "server.py.before-loop-guard-v5"
+    v5_module = folder / "strata_loop_guard_v5.py"
+    for path in (server, backup, legacy_backup, v5_backup, v5_module):
         check_path(path)
-    if legacy_backup.exists():
-        if backup.exists() and backup.read_bytes() != legacy_backup.read_bytes():
-            raise ValueError("Conflicting V4 and V5 server backups. Review manually.")
-        backup = legacy_backup
+    backups = [p for p in (legacy_backup, v5_backup, backup) if p.exists()]
+    if backups:
+        backup = backups[0]
+        if any(p.read_bytes() != backup.read_bytes() for p in backups[1:]):
+            raise ValueError("Conflicting server backups. Review manually.")
     current = server.read_bytes()
     original = backup.read_bytes() if backup.exists() else current
     modified = patched_server(original)
-    upgrading = legacy_backup.exists() and current == legacy_hook(modified)
+    upgrading = None
+    if legacy_backup.exists() and current == legacy_hook(modified):
+        upgrading = "V4"
+    elif (legacy_backup.exists() or v5_backup.exists()) and current == v5_hook(modified):
+        upgrading = "V5"
     if not upgrading and current not in (original, modified):
         raise ValueError("The server differs from the original and supported hooks. Review manually.")
     installed = current == modified
@@ -169,7 +184,11 @@ def run(control: Path, mode: str) -> str:
         check_path(path)
     if (folder / SOURCE).exists() and not legacy_backup.exists():
         raise ValueError("An unrecognized guard module exists. Review the custom installation.")
-    if upgrading and (not config.exists() or not (folder / SOURCE).exists()):
+    if v5_module.exists() and not (v5_backup.exists() or legacy_backup.exists()):
+        raise ValueError("Unrecognized V5 module without an original backup.")
+    if upgrading == "V5" and (not config.exists() or not v5_module.exists()):
+        raise ValueError("Incomplete V5 installation. Review the module and policy first.")
+    if upgrading == "V4" and (not config.exists() or not (folder / SOURCE).exists()):
         raise ValueError("Incomplete V4 installation. Review the module and policy first.")
     module_data = (HERE / SOURCE).read_bytes()
     compile(module_data, str(module), "exec")
@@ -177,28 +196,28 @@ def run(control: Path, mode: str) -> str:
         raise ValueError("A different module already exists. Refusing to overwrite it.")
     policy_file = config if config.exists() else HERE / CONFIG
     policy = Policy.read(policy_file)
-    if policy.info()["version"] != 5:
+    if policy.info()["version"] != 7.1 or policy.info().get("tool_revision") != "7.1.1":
         raise ValueError("Unexpected guard version")
     status = "enabled" if policy.enabled else "disabled"
     pending_notices = missing_notices(folder)
     if mode == "check" or installed:
         if not installed or not module.is_file() or not config.is_file():
-            raise ValueError("No complete V5 installation with matching backup")
+            raise ValueError("No complete V7.1.1 installation with matching backup")
         if pending_notices:
             if mode == "check":
-                raise ValueError("V5 installed without complete license notices. Run --apply to add them.")
+                raise ValueError("V7.1.1 installed without complete license notices. Run --apply to add them.")
             if mode == "preview":
-                return "V5 installed. Run --apply to add missing license notices. Dry run, no changes."
+                return "V7.1.1 installed. Run --apply to add missing license notices. Dry run, no changes."
             if mode != "apply":
                 raise ValueError("Unknown operation")
             for path, data in pending_notices.items():
                 create(path, data)
-            return "Added missing V5 license notices only. No restart needed."
-        return f"V5 installed on disk. Guard {status}. This does not check a running process."
+            return "Added missing V7.1.1 license notices only. No restart needed."
+        return f"V7.1.1 installed on disk. Guard {status}. This does not check a running process."
     if mode == "preview":
         if upgrading:
-            return (f"V4 hook recognized. Guard {status}. --apply will switch to V5 and keep "
-                    "the V4 module inactive. Port local customizations separately. Dry run, no changes.")
+            return (f"{upgrading} hook recognized. Guard {status}. --apply will switch to V7.1.1 and keep "
+                    f"the {upgrading} module inactive. Port local customizations separately. Dry run, no changes.")
         return f"Compatible with Control {VERSION}. Guard {status}. Dry run, no changes."
     if mode != "apply":
         raise ValueError("Unknown operation")
@@ -215,7 +234,7 @@ def run(control: Path, mode: str) -> str:
     if backup.read_bytes() != original or module.read_bytes() != module_data or Policy.read(config) != policy:
         raise ValueError("Files changed during installation. No server activation.")
     replace_server(server, current, modified)
-    action = "Upgraded V4 to V5" if upgrading else "Installed V5"
+    action = f"Upgraded {upgrading} to V7.1.1" if upgrading else "Installed V7.1.1"
     return f"{action}. Guard {status}. Restart Strata to load the hook."
 
 
@@ -225,7 +244,7 @@ def main() -> int:
                         help="Control root containing VERSION and serve/server.py")
     options = parser.add_mutually_exclusive_group()
     for name, help_text in (
-        ("apply", "install V5 or upgrade a matching public V4 installation"),
+        ("apply", "install V7.1.1 or upgrade a matching public V4 or V5 installation"),
         ("check", "verify installed files on disk"),
         ("restore", "restore the matching original server, keeping sidecar files"),
     ):
@@ -235,7 +254,7 @@ def main() -> int:
     try:
         print(run(args.control, args.mode or "preview"))
     except (OSError, TypeError, ValueError, SyntaxError) as exc:
-        print(f"V5: {exc}", file=sys.stderr)
+        print(f"V7.1.1: {exc}", file=sys.stderr)
         return 1
     return 0
 
