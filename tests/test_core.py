@@ -202,9 +202,31 @@ class InstallerTests(unittest.TestCase):
                 install.patched_server(src)
 
     def test_patch_headers(self):
-        data = (install.HERE / "server.patch").read_text(encoding="utf-8").splitlines()
-        self.assertEqual(data[:2], install.HEADERS)
-        self.assertEqual(sum(bool(install.HUNK.fullmatch(line)) for line in data), 19)
+        self.assertEqual(set(install.PATCHES), {"0.1.96", "0.1.98"})
+        for version, (filename, count) in install.PATCHES.items():
+            with self.subTest(version=version):
+                data = (install.HERE / filename).read_text(encoding="utf-8").splitlines()
+                self.assertEqual(data[:2], install.HEADERS)
+                self.assertEqual(sum(bool(install.HUNK.fullmatch(line)) for line in data), count)
+
+    def test_patch_selection_is_explicit(self):
+        for version, filename in (("0.1.96", "server.patch"), ("0.1.98", "server-0.1.98.patch")):
+            with self.subTest(version=version), patch.object(Path, "read_text", autospec=True,
+                    return_value="\n".join(install.HEADERS)) as read:
+                with self.assertRaisesRegex(ValueError, "patch hunks"):
+                    install.patched_server(b"", version)
+                read.assert_called_once_with(install.HERE / filename, encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "Supported Control versions"):
+            install.patched_server(b"", "0.2.46")
+
+    def test_legacy_backups_cannot_cross_control_versions(self):
+        for name in ("server.py.before-loop-guard-v4", "server.py.before-loop-guard-v5"):
+            with self.subTest(name=name), patch.object(Path, "read_text", return_value="0.1.98"), \
+                    patch.object(install, "check_path"), patch.object(install, "create") as create, \
+                    patch.object(Path, "exists", lambda path: path.name == name):
+                with self.assertRaisesRegex(ValueError, "V4/V5 backups"):
+                    install.run(install.HERE, "apply")
+                create.assert_not_called()
 
     def test_matching_legacy_hook(self):
         lines = (install.HERE / "server.patch").read_text(encoding="utf-8").splitlines()

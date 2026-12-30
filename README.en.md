@@ -1,8 +1,21 @@
 # Strata Qwen4 Loop Guard V7.1.1
 
-[中文说明](README.md) · [Download v7.1.1](https://github.com/ldzp0515-dotcom/strata-qwen4-loop-guard/archive/refs/tags/v7.1.1.zip) · [Server diff](server.patch) · [Default policy](qwen-loop-guard.json) · [MITNC-1.1](LICENSE)
+[中文说明](README.md) · [Download V7.1.1 for Strata 0.2.46](https://github.com/ldzp0515-dotcom/strata-qwen4-loop-guard/archive/refs/tags/v7.1.1-strata.0.2.46.zip) · [Default policy](qwen-loop-guard.json) · [MITNC-1.1](LICENSE)
 
-An independent patch for **Strata Control 0.1.96** and Qwen4. It targets repeated reasoning, repetitive prose and duplicate tool calls in long sessions. The release uses the same guard logic and policy as the original local integration. It loads the policy from the server directory so it can run without a custom dashboard.
+An independent patch for **Strata Control 0.1.98 and 0.1.96** and Qwen4. It targets repeated reasoning, repetitive prose and duplicate tool calls in long sessions. The release uses the same guard logic and policy as the original local integration. It loads the policy from the server directory so it can run without a custom dashboard.
+
+## Strata 0.2.46 compatibility
+
+The Windows package for [Strata 0.2.46](https://github.com/Niko1221/Strata/releases/tag/v0.2.46) uses Control 0.1.98. The installer selects the patch using the target directory’s `VERSION` file. Both versions use the same V7.1.1 policy and thresholds.
+
+| Control | Server diff | Supported paths |
+| --- | --- | --- |
+| 0.1.98 | [20 hunks](server-0.1.98.patch) | Fresh install, check, restore and reapply |
+| 0.1.96 | [Original 19 hunks](server.patch) | All of the above plus upgrades from public v4, v4.0.1 and v5 |
+
+When upgrading Strata, keep the previous directory for rollback. Install into a fresh Control directory and migrate only the valid policy JSON. Keep old server files, backups and modules in their original directory. Upstream updates may replace the hook. Run `--check` against the directory the server actually uses.
+
+The new hook keeps upstream word-chain detection, draft retries, thinking stall recovery and end-marker parsing. A run of 300 words without recognized sentence boundaries during reasoning can also trigger native recovery. Guarded recovery keeps the request’s sampling parameters. Disabling the guard restores upstream behavior.
 
 ## Changes since V5
 
@@ -24,7 +37,7 @@ The guard uses client-supplied history and cannot inspect disk state. File depen
 
 ## Install, upgrade from v4, v4.0.1 or v5, and roll back
 
-Use Python 3.12 from the repository root. Replace `<CONTROL>` with the directory containing `VERSION` and `serve/server.py`. Check the Python Control version independently of the GPU backend. Start with a dry run and stop the target service before applying the patch.
+Use Python 3.12 from the repository root. Replace `<CONTROL>` with the directory containing `VERSION` and `serve/server.py`. Check the Python Control version independently of the GPU backend. Wait until the request queue is empty and all active requests have finished before stopping the target service and applying the patch. The first command is a dry run.
 
 ```sh
 python -B install.py --control "<CONTROL>"
@@ -34,7 +47,7 @@ python -B install.py --control "<CONTROL>" --check
 
 For reasoning recovery, merge `"reasoning_loop_recovery": "recover"` into the active Strata model service JSON. Keep all other settings. Start the service again. The installer only works on disk and does not start a process, make network requests or change model configuration. Do not stack this patch on a custom installation with an existing guard hook.
 
-The installer checks 19 source hunks, deploys `serve/strata_loop_guard_v711.py` and activates the hook last. Existing valid `serve/qwen-loop-guard.json` settings are preserved.
+The installer checks the source context and line numbers for the selected patch, deploys `serve/strata_loop_guard_v711.py` and activates the hook last. Existing valid `serve/qwen-loop-guard.json` settings are preserved.
 
 - A fresh install saves the original server as `serve/server.py.before-loop-guard-v7.1.1`.
 - For a public `v4` or `v4.0.1` installation, look for `V4 hook recognized` in the preview and use the same commands above. The installer reuses `serve/server.py.before-loop-guard-v4` and leaves the previous `serve/strata_loop_guard.py` in place but inactive. Port any custom code from the old module separately.
@@ -65,7 +78,7 @@ For offline integration tests, use a patched **isolated copy** with the default 
 python -B tests/replay.py --control "<CONTROL>" --tokenizer "<TOKENIZER>" -q
 ```
 
-The release passed **25 core tests** on Windows with Python 3.12 and Control 0.1.96. Five installation paths were tested with both the original Qwen4 and Unbound tokenizer and template sets. These cover a fresh installation, upgrades from `v4`, `v4.0.1` and `v5`, and an upgrade from a V4 installation previously upgraded to V5. All ten runs passed the same **184 replay tests**.
+The compatibility release passed **27 core tests** and **28 installer scenarios** on Windows with Python 3.12. We ran replays with the stock Qwen4 template and froggeric v23.0. Each template passed **188 tests** on Control 0.1.98 and **185 tests** on Control 0.1.96, with three 0.1.98-only tests skipped on the earlier version.
 
 Replays cover ordered file lists, multiple patterns, rebuilds after edits, tool retries, history filtering, concurrent requests, streaming and non-streaming responses, and long-context budgets. They use real tokenizers, templates, the parser and the loopback HTTP stack with scripted model output. They do not execute tools or measure the repetition rate of a live model.
 
@@ -75,6 +88,6 @@ Heuristics can miss paraphrases or stop intentionally repetitive text. Forced to
 
 Original contributions are available under [MITNC-1.1 (MIT + No Capture)](LICENSE), identified by `LicenseRef-MITNC-1.1`. This source-available license permits commercial use subject to its conditions and the exclusions in Section 2. Keep the full license, copyright and attribution notices when copying or redistributing the work. See the [license text](LICENSE) for the full terms.
 
-Pre-existing code from [Niko1221/Strata](https://github.com/Niko1221/Strata), including excerpts in `server.patch`, retains its [MIT license](THIRD_PARTY_NOTICES.md). The MITNC restrictions apply only to this project's original contributions.
+Pre-existing code from [Niko1221/Strata](https://github.com/Niko1221/Strata), including excerpts in both server patches, retains its [MIT license](THIRD_PARTY_NOTICES.md). The MITNC restrictions apply only to this project's original contributions.
 
 Starting with `v4.0.1`, the installer places both notices in `serve/qwen-loop-guard.LICENSE` and `serve/qwen-loop-guard.NOTICES.md`. Upgrades from the public `v4` installer add any missing notices. The notices remain after rollback.

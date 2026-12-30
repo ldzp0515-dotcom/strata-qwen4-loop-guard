@@ -1,0 +1,307 @@
+--- a/serve/server.py
++++ b/serve/server.py
+@@ -6152,6 +6152,11 @@
+ 
+ 
+ class Service:
++    qwen_guard_revision = 2
++    # Revision 2 is the server hook ABI. Use a separate module for V7.1.1.
++    from pathlib import Path as _LoopGuardPath
++    from serve.strata_loop_guard_v711 import Policy as _LoopGuardPolicy
++    qwen_guard_policy = _LoopGuardPolicy.read(_LoopGuardPath(__file__).with_name("qwen-loop-guard.json"))
+     def __init__(self, engine: Engine, tokenizer, template: ChatTemplate, model_name: str = "qwen3.8-flash-next",
+                  vision: Vision | None = None, sampling_defaults: dict | None = None,
+                  fit_max_tokens: bool = True):
+@@ -8285,6 +8290,8 @@
+         """-> (ids, thinking, max_new). An unset or non-positive max_new (some clients send -1) means "unlimited":
+         the rest of the context.  `force` (forced_call): without thinking the reply starts with it, so it ends the
+         prompt; with thinking, Service.run writes it once the thinking is over."""
++        if self.family == "qwen4" and self.qwen_guard_policy is not None:
++            self.qwen_guard_policy.prepare(messages, cancel, req)
+         with contextlib.ExitStack() as retained:
+             return self._prepare(messages, tools, kwargs, max_new, force, req, cancel, retained)
+ 
+@@ -9009,14 +9016,25 @@
+                                    and issubclass(self.parser_cls, OutputParser)))
+         parser_done, markup_retried, budget_wrapped = False, None, False
+ 
++        policy = self.qwen_guard_policy if self.family == "qwen4" else None
++        guard = policy.begin(cancel, sampling) if policy and policy.enabled and not raw else None
++        if guard:
++            guard.declared_names = {t["name"] for t in tools or () if isinstance(t,dict) and isinstance(t.get("name"),str)}
++            guard.parallel_ok = guard.parallel_ok and not force and self.family == "qwen4"
++        interval = policy.check_every_tokens if guard else LOOP_CHECK_EVERY
++
++        def guarded(evs):
++            return guard.events(evs, Event, n) if guard else evs
++
+         def cut(evs):
+             """The events with the answer's text cut at a stop string (OpenAI stop, Anthropic stop_sequences), then
+             through the tool-markup hold (a).  A finished call's written values are kept for its return in the
+             history (frontend.WrittenCalls)."""
+-            for ev in evs:
++            accepted = guarded(hold.push(_cut(evs)))
++            for ev in accepted:
+                 if ev.kind == "tool_call" and ev.call is not None:
+                     WRITTEN_CALLS.remember(ev.call)
+-            return hold.push(_cut(evs))
++            return accepted
+ 
+         def _cut(evs):
+             if stops is None:
+@@ -9045,7 +9063,7 @@
+         nf_retried = False                              # #879: the request was sent again after non-finite logits
+         timings, before = None, None                    # this request's timings; the engine's `last` before it
+         recovery_count, reasoning_text, repeat_coverage = 0, "", 0.0
+-        looped, next_loop_check = False, LOOP_CHECK_EVERY       # #728: reasoning that repeats whole passages
++        looped, next_loop_check = False, interval       # #728: reasoning that repeats whole passages
+         loop_wrap = False       # a loop closed like the budget (no effort sentence to swap)
+         raw_ids = []                                    # every generated id (STRATA_DEBUG: dump raw model text)
+         admission_rejected = False                      # #3040: the engine's batch slots refused it before it read anything
+@@ -9075,6 +9093,8 @@
+         st = {} if par else self.status
+         rate = collections.deque(maxlen=32) if par else self.rate
+         request_id = uuid.uuid4().hex[:12]
++        if guard:
++            guard.request_id = request_id
+         setattr(cancel, "_strata_request_id", request_id)
+         deadline = time.monotonic() + self.queue_timeout_s if self.queue_timeout_s is not None else None
+         if deadline is not None:
+@@ -9179,7 +9199,7 @@
+                     ban_ids = self._think_ban_ids()
+                     think_eos_retries = 0           # #5839/#9245: reactive 1-token banned steps used in this request
+                     ban_next_one = False            # next pass runs 1 token with stop_ids banned, then resumes unbiased
+-                    for ev in opening:
++                    for ev in guarded(opening):
+                         yield "event", ev
+                     pass_n = 0      # (the passes of this request sent so far)
+                     draft_downgraded = False
+@@ -9291,9 +9311,17 @@
+                                 for ev in evs:
+                                     if self.reasoning_loop_recovery and ev.kind == "reasoning":
+                                         reasoning_text += ev.text or ""
++                                        if guard and len(reasoning_text) > 160000:
++                                            reasoning_text = reasoning_text[-120000:]
++                                    if guard and ev.kind == "content":
++                                        guard.content(ev.text, n)
+                                     if ev.kind in ("content", "tool_start", "tool_call"):
+                                         answered = True
+                                     yield "event", ev
++                                if guard and (guard.stop or guard.batch_start is not None):
++                                    guard.after_feed(parser, piece, n, seg)
++                                if guard and guard.stop:
++                                    break
+                                 if evs:
+                                     last_out = time.perf_counter()
+                                 elif time.perf_counter() - last_out >= KEEPALIVE_S:
+@@ -9321,22 +9349,30 @@
+                                             if not noted and thought >= landing[0] and ended:
+                                                 note = True
+                                                 break
+-                                if (not raw and self.reasoning_loop_recovery and not recovery_count
++                                if (not raw and self.reasoning_loop_recovery and (not recovery_count or guard)
+                                         and (parser.state == "reasoning" or getattr(parser, "reasoning_now", False))
+                                         and n >= next_loop_check and parser.clean and not parser.pending
+                                         and not detok.pending()):
+-                                    next_loop_check = n + LOOP_CHECK_EVERY
+-                                    repeat_coverage = reasoning_repeat_coverage(reasoning_text)
++                                    next_loop_check = n + interval
++                                    if guard:
++                                        hit, repeat_coverage = guard.reasoning(reasoning_text, reasoning_repeat_coverage)
++                                    else:
++                                        repeat_coverage = reasoning_repeat_coverage(reasoning_text)
++                                        hit = repeat_coverage >= LOOP_COVERAGE
+                                     chain_loop = reasoning_word_chain(reasoning_text)
+-                                    if repeat_coverage >= LOOP_COVERAGE or chain_loop:
+-                                        loop_rule = "repeat" if repeat_coverage >= LOOP_COVERAGE else "word-chain"
++                                    if hit or chain_loop:
++                                        loop_rule = "repeat" if hit else "word-chain"
++                                        if guard and (recovery_count >= 2 or wraps):
++                                            guard.stop = "reasoning_reopened"
++                                            guard.note(guard.stop, n, repeat_coverage)
++                                            break
+                                         if self.reasoning_loop_recovery == "stop":
+                                             print(f"[strata] repeated reasoning detected at {n} tokens "
+                                                   f"(rule={loop_rule}, coverage={repeat_coverage:.3f}); stopping reply "
+                                                   "(reasoning_loop_recovery)", flush=True)
+                                             looped = True        # #728 / #10001: end the reply here, as for a repeated token
+                                             break
+-                                        if not emb:              # "recover": not for a request with pictures
++                                        if not emb and not recovery_count:  # a single downgrade; never replay the same prompt twice
+                                             recover_prompt = focused_recovery_prompt(self.tok, ids, raw_ids)
+                                             if recover_prompt is not None:
+                                                 break
+@@ -9349,6 +9385,14 @@
+                                                   f"(rule={loop_rule}, coverage={repeat_coverage:.3f}); closing thinking "
+                                                   "(reasoning_loop_recovery)", flush=True)
+                                             recovery_count += 1
++                                            if guard:
++                                                guard.note("end_thinking", n, repeat_coverage)
++                                                reasoning_text = ""
++                                                with self.status_lock:
++                                                    st["reasoning_recoveries"] = recovery_count
++                                                    if trace is not None:
++                                                        trace["reasoning_recoveries"] = recovery_count
++                                                        trace["reasoning_repeat_coverage"] = round(repeat_coverage, 3)
+                                             loop_wrap = True
+                                             wrap = True
+                                             break
+@@ -9422,6 +9466,52 @@
+                             continue
+                         if draft_retry and not cancel.is_set():
+                             continue
++                        # A tool call can be completed ONLY at EOS by parser.finish().
++                        # Inspect it before committing the request's history and releasing the FIFO.
++                        if (guard and guard.p.tool_dedup and self.family == "qwen4"
++                                and (guard.previous or guard.sent or guard.resume_count)
++                                and not parser_done and not guard.stop and not cancel.is_set()
++                                and not (wrap or note or opens or recover_prompt or repeated or looped or nonfinite)
++                                and (finish == "stop" or n >= max_new)
++                                and (stops is None or stops.hit is None)
++                                and (hold.calls or parser.state in ("content", "call", "rcall", "invoke")
++                                     or parser.has_tool_markup_to_finalize)):
++                            for ev in cut(parser.finish(finish)):
++                                answered = answered or ev.kind in ("content", "tool_start", "tool_call")
++                                yield "event", ev
++                            parser_done = True
++                        if guard:
++                            guard.end_batch(seg)
++                        if guard and guard.stop:
++                            # The previous segment is already drained. Reuse the same prompt prefix,
++                            # cancellation event, output counter, FIFO slot, request id and stream.
++                            if (guard.stop == "duplicate_tool" and self.family == "qwen4"
++                                    and not cancel.is_set() and (stops is None or stops.hit is None)):
++                                retry = guard.resume(self.tok, tools, forced_text, n, max_new,
++                                    self.engine.max_context - CTX_SLACK - len(prompt) - len(seg),
++                                    parser.state in ("reasoning", "rcall"))
++                                if retry is not None:
++                                    extra, room = retry
++                                    max_new = n + room
++                                    prompt = prompt + seg + extra
++                                    hold = ToolMarkupHold(False)
++                                    parser = self.parser_cls(thinking=False, tools=with_history_tools(tools, sampling),
++                                                             stream_tools=True, recover=self.tool_call_recovery,
++                                                             declared_only=declared_only,
++                                                             deferred=deferred or self.undeclared_tool_calls == "call")
++                                    if think_end_special_id is not None and hasattr(parser, "strict_think_end"):
++                                        parser.strict_think_end = True
++                                    if self.opencc is not None:
++                                        parser.display_filter = ToolArgDisplayFilter(self.opencc)
++                                    detok, tail, ltail = Detokenizer(self.tok), "", ""
++                                    run_tok, run_len = None, 0
++                                    parser_done, force, budget, landing = False, None, None, None
++                                    close_retried, reasoning_text = True, ""
++                                    finish = "length"
++                                    continue
++                            parser_done = True
++                            finish = "stop"
++                            break
+                         if nonfinite and not cancel.is_set():
+                             # #879: the engine emitted none of the poisoned window's tokens and reads its next prompt
+                             # from token 0.  Nothing sent yet: the same request once more, unseen by the client
+@@ -9446,6 +9536,9 @@
+                             break
+                         if recover_prompt is not None and not cancel.is_set() and n < max_new:
+                             recovery_count += 1
++                            if guard:
++                                guard.note("lower_effort", n, repeat_coverage)
++                                reasoning_text = ""  # the second strike requires fresh evidence
+                             # Only the settings that break the loop are raised (temperature to at least 1.0, and
+                             # presence penalty to at least 1.5 outside Qwen4 — #9197: Qwen4 thinking degrades under
+                             # presence_penalty=1.5): top_p and top_k are never touched, and the request dict is copied.
+@@ -9453,7 +9546,7 @@
+                             cur_pres = float((sampling or {}).get("presence_penalty") or 0)
+                             want_temp = max(1.0, cur_temp)
+                             want_pres = cur_pres if getattr(self, "family", None) == "qwen4" else max(1.5, cur_pres)
+-                            if (want_temp, want_pres) != (cur_temp, cur_pres):
++                            if not guard and (want_temp, want_pres) != (cur_temp, cur_pres):
+                                 sampling = {**(sampling or {}), "temperature": want_temp, "presence_penalty": want_pres}
+                             prompt = recover_prompt
+                             with self.status_lock:
+@@ -9557,9 +9650,10 @@
+                             # (a): the model stopped (a request with tools).  Read the rest of its output here, as the
+                             # end would: a call that is whole there goes out as one; when the reply ends in tool-call
+                             # markup that is no call (held back, not sent), it is written again once
+-                            for ev in cut(parser.finish("stop")):
+-                                yield "event", ev
+-                            parser_done = True
++                            if not parser_done:
++                                for ev in cut(parser.finish("stop")):
++                                    yield "event", ev
++                                parser_done = True
+                             dead = dead_markup_tail(hold.text) if hold.held and not hold.calls else None
+                             if dead is not None:
+                                 from serve import hytk as _hytk
+@@ -9693,7 +9787,7 @@
+                         if wrap and loop_wrap:
+                             loop_wrap = False
+                             print(f"[strata] repeated reasoning detected at {n} tokens (coverage={repeat_coverage:.3f}) "
+-                                  "and no effort sentence to swap: wrapping up the thinking (reasoning_loop_recovery)",
++                                  "wrapping up the thinking (reasoning_loop_recovery)",
+                                   flush=True)
+                         elif wrap:
+                             print(f"[strata] thinking budget reached ({reached} tokens): wrapping up the thinking"
+@@ -9718,6 +9812,8 @@
+                             finish = "stop"
+                             break
+                         prompt = prompt + seg + extra
++                    if guard:
++                        guard.settle(cancel.is_set(), finish, stops is not None and stops.hit is not None)
+                     if cancel.is_set():
+                         finish = "cancel"
+                     elif looped:
+@@ -9773,7 +9869,8 @@
+                                 # the request's whole prompt, and the tokens read of it (None: an older engine)
+                                 "prompt_total": len(ids), "prompt_read": last.get("prompt_read"),
+                                 "reasoning_recoveries": recovery_count,
+-                                "reasoning_repeat_coverage": round(repeat_coverage, 3),
++                                "reasoning_repeat_coverage": round(max(repeat_coverage, guard.reason_max, guard.reason_numeric) if guard else repeat_coverage, 3),
++                                **(guard.report() if guard else {}),
+                                 "engine_generated": last.get("generated"),
+                                 "prompt_ms": last.get("prompt_ms"), "wrapup_ms": last.get("wrapup_ms"),
+                                 "decode_ms": last.get("decode_ms"),
+@@ -9870,10 +9967,16 @@
+             for ev in cut(parser.finish(finish)):
+                 answered = answered or ev.kind in ("content", "tool_start", "tool_call") and bool((ev.text or "").strip() or ev.kind != "content")
+                 yield "event", ev
+-        for ev in hold.release():                   # no retry (or its reply): the held text goes out as it is
++        for ev in guarded(hold.release()):          # no retry (or its reply): the held text goes out as it is
+             answered = answered or ev.kind in ("content", "tool_start", "tool_call") and bool((ev.text or "").strip() or ev.kind != "content")
+             yield "event", ev
+         hold.armed = False
++        if (guard and guard.stop and not cancel.is_set()
++                and not (guard.stop == "duplicate_tool" and guard.delivered_tool)):
++            finish = "stop"
++            notice = guard.notice()
++            if notice:
++                yield "event", Event("content", notice)
+         if (not raw and self.inkling and not answered and finish in ("stop", "length") and max_new and max_new > INKLING_ROOM_MIN_CAP
+                 and not cancel.is_set()):
+             # Never a silent empty reply: nothing visible could be produced (the thinking took the whole token limit, or the model stopped with
+@@ -9918,7 +10021,7 @@
+                 if near:
+                     entry["closest_declared"] = near
+                 rejected.append(entry)
+-        if stops is not None and stops.hit is None and stops.held:
++        if not (guard and guard.stop) and stops is not None and stops.hit is None and stops.held:
+             # the held tail was not a stop string after all
+             for ev in hold.push([Event("content", stops.flush())]):
+                 yield "event", ev
+@@ -9933,6 +10036,8 @@
+         done = {"finish": finish, "completion_tokens": n, "reused": (timings or {}).get("cache_n", 0),
+                 "timings": timings, "reasoning_tokens": thinking_n,
+                 "reasoning_recoveries": recovery_count}
++        if guard:
++            done.update(guard.report())
+         if stops is not None and stops.hit is not None:
+             done["stop_sequence"] = stops.hit
+             if finish == "length":
+@@ -10207,6 +10312,8 @@
+                     last["usage"]["completion_tokens_details"].update(accepted_prediction_tokens=got["pred_accepted"], rejected_prediction_tokens=max(0, got["pred_drafted"] - got["pred_accepted"]))
+             if x.get("timings"):
+                 last["timings"] = x["timings"]          # llama.cpp's field: the speed its clients show
++            if x.get("loop_guard", {}).get("actions"):
++                last["strata_loop_guard"] = x["loop_guard"]
+             if x.get("rejected_tool_calls"):
+                 last["strata_rejected_tool_calls"] = x["rejected_tool_calls"]     # #3796: only when a call was refused as undeclared
+             if x.get("unread_tool_markup"):

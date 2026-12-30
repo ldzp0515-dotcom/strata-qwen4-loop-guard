@@ -1,10 +1,23 @@
 # Strata Qwen4 防复读补丁 V7.1.1
 
-**非官方补丁 · Strata Control 0.1.96 · Qwen4 · Python 3.12 实测**
+**非官方补丁 · Strata 0.2.46 · Control 0.1.98 / 0.1.96 · Python 3.12 实测**
 
 减少 Qwen4 在长对话中反复思考、正文复读和重复调用工具的情况。适合通过 Strata 的 OpenAI 兼容接口使用工具的客户端，例如 OpenCode。**模型与分词器不随补丁发布。**
 
-[下载 v7.1.1 源码包](https://github.com/ldzp0515-dotcom/strata-qwen4-loop-guard/archive/refs/tags/v7.1.1.zip) · [查看服务端改动](server.patch) · [默认配置](qwen-loop-guard.json) · [MITNC-1.1](LICENSE) · [English](README.en.md)
+[下载 V7.1.1 适配版](https://github.com/ldzp0515-dotcom/strata-qwen4-loop-guard/archive/refs/tags/v7.1.1-strata.0.2.46.zip) · [默认配置](qwen-loop-guard.json) · [MITNC-1.1](LICENSE) · [English](README.en.md)
+
+## Strata 0.2.46 兼容性
+
+[Strata 0.2.46](https://github.com/Niko1221/Strata/releases/tag/v0.2.46) 的 Windows 安装包使用 Control 0.1.98。安装器根据目标目录的 `VERSION` 选择补丁。两版使用相同的 V7.1.1 规则、阈值和默认配置。
+
+| Control 版本 | 服务端改动 | 支持的安装路径 |
+| --- | --- | --- |
+| 0.1.98 | [20 处改动](server-0.1.98.patch) | 全新安装、检查、回退、重新安装 |
+| 0.1.96 | [原有 19 处改动](server.patch) | 上述操作及从公开版 v4、v4.0.1、v5 升级 |
+
+从旧版 Strata 切换到 0.2.46 时，保留旧目录以便回退。在新 Control 目录中安装，可迁移原有的有效策略 JSON。不要把旧版的 `server.py`、备份或模块复制到新版目录。上游更新程序可能会替换服务代码，升级后请对实际启动的 Control 目录运行 `--check`。
+
+新版保留上游的长词串检测、草稿失败重试、思考流停滞恢复和结束标记解析。例如，思考中连续 300 个英文单词之间没有断句标点或换行，就可能触发原生检测。开启补丁后，防复读恢复会保留请求的采样参数。关闭补丁后，服务按上游逻辑处理。
 
 ## 从 V5 升级后有哪些变化
 
@@ -32,7 +45,7 @@
 
 ## 安装或从公开版 v4、v4.0.1 或 v5 升级
 
-1. 解压或克隆本仓库。在实际使用的 **Control 目录** 找到 `VERSION` 和 `serve/server.py`。确认 `VERSION` 为 `0.1.96`。这是 Python 控制层版本，不能用 GPU 引擎或整包版本替代。
+1. 解压或克隆本仓库。在实际使用的 **Control 目录** 找到 `VERSION` 和 `serve/server.py`。确认 `VERSION` 为 `0.1.98` 或 `0.1.96`。这是 Python 控制层版本，不能用 GPU 引擎或整包版本替代。
 2. 在仓库根目录运行以下命令。将 `<CONTROL>` 换成实际路径。首条命令只检查兼容性，确认无活动请求并停止目标服务后再执行 `--apply`。
 
 ```sh
@@ -51,7 +64,7 @@ python -B install.py --control "<CONTROL>" --check
 
 4. 重新启动目标服务，在新请求中验证。安装器不会联网、启停服务、修改模型权重、重写模型配置、调整最大输出或修改思考预算。`--check` 只检查磁盘文件。已启动的 Python 进程需要重新加载才能使用补丁。
 
-安装器检查 19 处补丁上下文，保留原文件的换行和 UTF-8 BOM 设置。它先部署 `serve/strata_loop_guard_v711.py`，保留已有的有效 `serve/qwen-loop-guard.json`，最后切换 `serve/server.py` 的导入。
+安装器逐处核对对应版本的补丁上下文和行号，保留原文件的换行和 UTF-8 BOM 设置。它先部署 `serve/strata_loop_guard_v711.py`，保留已有的有效 `serve/qwen-loop-guard.json`，最后切换 `serve/server.py` 的导入。
 
 - 全新安装会将原始服务文件备份为 `serve/server.py.before-loop-guard-v7.1.1`。
 - 从公开版 `v4` 或 `v4.0.1` 升级时，预览应显示 `V4 hook recognized`。确认后用同一组命令直接升级。安装器沿用 `serve/server.py.before-loop-guard-v4`。旧模块 `serve/strata_loop_guard.py` 留在原位，服务改用 V7.1.1。自行修改的旧模块代码需另行迁移。
@@ -91,7 +104,7 @@ python -B -m unittest discover -s tests -p test_core.py -v
 python -B tests/replay.py --control "<CONTROL>" --tokenizer "<TOKENIZER>" -q
 ```
 
-发布前在 Windows、Python 3.12、Control 0.1.96 上通过了 **25 项基础测试**。全新安装、从 `v4`、`v4.0.1`、`v5` 直接升级，以及从已升级到 V5 的 V4 环境再次升级，共五条路径。每条路径分别用 Qwen4 原版和 Unbound 的分词器及模板运行同一套 **184 项回放测试**，共 10 组，全部通过。
+本次适配在 Windows、Python 3.12 上通过了 **27 项基础测试**和 **28 组安装与异常处理检查**。使用 Qwen4 原配模板和 froggeric v23.0 分别回放，Control 0.1.98 每组通过 **188 项**，Control 0.1.96 每组通过 **185 项**，跳过 3 项新版专用测试。
 
 回放覆盖固定文件清单、多组通配符、修改后重新合并、误拦后的续答、历史提示过滤、并发请求、流式与非流式接口和长上下文预算。测试使用真实分词器、模板、解析器和本机回环 HTTP 服务，由脚本模拟模型输出，不执行工具。结果不能用于估算真实模型的复读率。
 
@@ -116,6 +129,6 @@ python -B install.py --control "<CONTROL>" --restore
 
 本项目的原创部分采用 [MITNC-1.1（MIT + No Capture）](LICENSE)，标识为 `LicenseRef-MITNC-1.1`。这是一份源码可用许可证。未被第 2 条排除的使用者遵守许可条件后可以商用。复制或再分发时请保留完整许可证、版权和相关声明。具体条件以[许可原文](LICENSE)为准。
 
-[Strata](https://github.com/Niko1221/Strata) 原有代码（含 `server.patch` 中引自上游的片段）继续适用 [MIT 许可](THIRD_PARTY_NOTICES.md)。MITNC-1.1 的限制仅适用于本项目的原创贡献。
+[Strata](https://github.com/Niko1221/Strata) 原有代码（含两个服务端补丁中引自上游的片段）继续适用 [MIT 许可](THIRD_PARTY_NOTICES.md)。MITNC-1.1 的限制仅适用于本项目的原创贡献。
 
 从 `v4.0.1` 起，安装器把两份声明保存到 `serve/qwen-loop-guard.LICENSE` 和 `serve/qwen-loop-guard.NOTICES.md`。从公开版 `v4` 升级时会补齐缺少的声明。回退后声明仍会保留。

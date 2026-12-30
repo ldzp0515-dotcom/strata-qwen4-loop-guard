@@ -10,6 +10,7 @@ import pathlib
 import sys
 import threading
 import unittest
+from unittest.mock import patch
 
 if not __debug__:
     raise RuntimeError("Do not use Python -O for regression tests")
@@ -110,6 +111,12 @@ def run(scripts,level="off",past=None,limit=20000,stream=False,budget=None,enabl
 LOOP="I will check the same thing and verify all of the details once again. "*345
 CJK="现在我马上开始整理这份报告，马上写入文件，请稍等片刻。"*180
 NUM=" ".join(f"On segment {i} I need to derive {i+1} and count {i+2} items before repeating {i+3}." for i in range(410))
+CONTROL_VERSION=(control/'VERSION').read_text('utf-8-sig').strip()
+
+def fresh_words():
+    import random
+    rng=random.Random(3019)
+    return ["".join(rng.choices("abcdefghijklmnopqrstuvwxyz",k=7)) for _ in range(530)]
 
 class Regression(unittest.TestCase):
     def test_reason_twice(self):
@@ -294,13 +301,24 @@ class Regression(unittest.TestCase):
         self.assertIn("Done.",t)
 
     def test_no_stale_evidence(self):
-        # High initial repetition, then fresh material long enough to schedule another check.
-        import random
-        rng=random.Random(3019)
-        fresh=" ".join("".join(rng.choices("abcdefghijklmnopqrstuvwxyz",k=7)) for _ in range(530))
+        # Keep the original word stream but delimit sentences for the native 0.1.98 word-chain rule.
+        words=fresh_words()
+        fresh=". ".join(" ".join(words[i:i+25]) for i in range(0,len(words),25))
         _,d,t,c,_=run([LOOP,fresh+"</think>Done."],level="xhigh")
         self.assertEqual(d["loop_guard"]["actions"],["lower_effort"])
         self.assertTrue(t.endswith("Done."))
+
+    def test_unpunctuated_chain_after_recovery(self):
+        chain=" ".join(fresh_words())
+        self.assertEqual(S.reasoning_repeat_coverage(chain),0)
+        _,d,t,_,_=run([LOOP,chain+"</think>Done.","Finished."],level="xhigh")
+        if CONTROL_VERSION=="0.1.98":
+            self.assertTrue(S.reasoning_word_chain(chain))
+            self.assertEqual(d["loop_guard"]["actions"],["lower_effort","end_thinking"])
+            self.assertTrue(t.endswith("Finished."))
+        else:
+            self.assertEqual(d["loop_guard"]["actions"],["lower_effort"])
+            self.assertTrue(t.endswith("Done."))
 
     def test_alternating_pages(self):
         a,b="https://example.invalid/a","https://example.invalid/b"
@@ -2059,6 +2077,58 @@ class FileList(unittest.TestCase):
                     parts=r['choices'][0]['message']['tool_calls']
                 self.assertEqual([p['function']['name'] for p in parts if p.get('id')],['shell'])
                 self.assertEqual(json.loads(''.join(p['function'].get('arguments','') for p in parts)),{'command':arr.BUILD})
+
+
+@unittest.skipUnless(CONTROL_VERSION=="0.1.98","Control 0.1.98 only")
+class Control98(unittest.TestCase):
+    def test_stock_chain_when_guard_disabled(self):
+        svc,d,t,_,_=run([" ".join(fresh_words()),"Ready.</think>Done."],level="xhigh",enabled=False)
+        self.assertNotIn("loop_guard",d)
+        self.assertEqual(d["reasoning_recoveries"],1)
+        self.assertEqual(len(svc.engine.passes),2)
+        sample=svc.engine.passes[1][2]
+        self.assertEqual((sample["temperature"],sample["top_p"],sample["presence_penalty"]),(1.,.95,0.))
+        self.assertTrue(t.endswith("Done."))
+
+    def test_first_draft_downgrade_preserves_tool_guard(self):
+        def configure(svc,cancel,ids):
+            generate=svc.engine.generate
+            def first_fail(*args,**kwargs):
+                svc.engine.generate=generate
+                # Raise on first iteration, just as the real generator does.
+                yield from ()
+                raise S.DraftDowngradeError("synthetic first step")
+            svc.engine.generate=first_fail
+        svc,d,_,calls,_=run([call(),"Done."],past=prior(),configure=configure)
+        self.assertFalse(calls)
+        self.assertEqual(d["loop_guard"]["actions"],["duplicate_tool","resume_after_duplicate"])
+        self.assertEqual([s["spec"] for _,_,s in svc.engine.passes],[0,0])
+        self.assertEqual(d["loop_guard"]["tool_resume_outcome"],"answered")
+
+    def test_stall_before_tool_keeps_one_request(self):
+        prefix=tok.encode(" ".join(fresh_words()[:95]),parse_special=False)
+        self.assertGreater(len(prefix),256)
+        monotonic=S.time.monotonic
+        def configure(svc,cancel,ids):
+            svc.has_mtp=True
+            generate=svc.engine.generate
+            def first_pass(*args,**kwargs):
+                svc.engine.generate=generate
+                yield from prefix
+                yield None
+                clock.monotonic.side_effect=lambda: monotonic()+60
+                yield None
+            svc.engine.generate=first_pass
+        with patch.object(S,"THINK_STALL_S",45.), patch.object(S,"time",wraps=S.time) as clock:
+            svc,d,_,calls,_=run("Ready.</think>"+call("read",path="next"),level="high",
+                                past=prior(),configure=configure)
+        self.assertEqual([c.name for c in calls],["read"])
+        self.assertEqual(d["loop_guard"]["actions"],[])
+        self.assertEqual(len(svc.engine.passes),1)
+        ids,remaining,sample=svc.engine.passes[0]
+        self.assertEqual(ids[-len(prefix):],prefix)
+        self.assertEqual(remaining,20000-len(prefix))
+        self.assertEqual(sample["spec"],0)
 
 
 if __name__=='__main__':unittest.main(verbosity=2)

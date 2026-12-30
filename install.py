@@ -1,4 +1,4 @@
-"""Offline installer for Strata Control 0.1.96. Without flags, only inspect files."""
+"""Offline installer for Strata Control 0.1.96 and 0.1.98. Without flags, only inspect files."""
 from __future__ import annotations
 
 import argparse
@@ -12,7 +12,11 @@ sys.dont_write_bytecode = True
 from strata_loop_guard import Policy
 
 HERE = Path(__file__).resolve().parent
-VERSION = "0.1.96"
+LEGACY_CONTROL = "0.1.96"
+PATCHES = {
+    LEGACY_CONTROL: ("server.patch", 19),
+    "0.1.98": ("server-0.1.98.patch", 20),
+}
 SOURCE = "strata_loop_guard.py"
 MODULE = "strata_loop_guard_v711.py"
 CONFIG = "qwen-loop-guard.json"
@@ -24,8 +28,11 @@ HUNK = re.compile(r"@@ -(\d+),(\d+) \+(\d+),(\d+) @@")
 HEADERS = ["--- a/serve/server.py", "+++ b/serve/server.py"]
 
 
-def patched_server(raw: bytes) -> bytes:
+def patched_server(raw: bytes, version: str = LEGACY_CONTROL) -> bytes:
     """Apply this release's unified diff in memory. No fuzzy or offset matching."""
+    if version not in PATCHES:
+        raise ValueError(f"Supported Control versions: {', '.join(PATCHES)} (found {version!r})")
+    filename, expected_count = PATCHES[version]
     bom = b"\xef\xbb\xbf" if raw.startswith(b"\xef\xbb\xbf") else b""
     text = raw[len(bom):].decode("utf-8")
     newline = "\r\n" if "\r\n" in text else "\n"
@@ -35,7 +42,7 @@ def patched_server(raw: bytes) -> bytes:
     if "qwen_guard_revision =" in text or "qwen_guard_policy" in text:
         raise ValueError("Existing guard hook found. Do not stack installations.")
     src = text.split("\n")
-    diff = (HERE / "server.patch").read_text(encoding="utf-8").splitlines()
+    diff = (HERE / filename).read_text(encoding="utf-8").splitlines()
     if diff[:2] != HEADERS:
         raise ValueError("Unexpected patch target")
     out = []
@@ -67,8 +74,8 @@ def patched_server(raw: bytes) -> bytes:
         out.extend(new)
         cursor = start + old_len
         count += 1
-    if count != 19:
-        raise ValueError(f"Expected 19 patch hunks, got {count}")
+    if count != expected_count:
+        raise ValueError(f"Expected {expected_count} patch hunks, got {count}")
     out.extend(src[cursor:])
     result = bom + newline.join(out).encode("utf-8")
     compile(result, "serve/server.py", "exec")
@@ -145,8 +152,8 @@ def run(control: Path, mode: str) -> str:
     control = control.resolve(strict=True)
     version = control / "VERSION"
     actual = version.read_text(encoding="utf-8-sig").strip()
-    if actual != VERSION:
-        raise ValueError(f"Only Control {VERSION} is supported (found {actual!r})")
+    if actual not in PATCHES:
+        raise ValueError(f"Supported Control versions: {', '.join(PATCHES)} (found {actual!r})")
     folder = control / "serve"
     server = folder / "server.py"
     legacy_backup = folder / "server.py.before-loop-guard-v4"
@@ -157,13 +164,15 @@ def run(control: Path, mode: str) -> str:
     for path in (server, backup, legacy_backup, v5_backup, v5_module):
         check_path(path)
     backups = [p for p in (legacy_backup, v5_backup, backup) if p.exists()]
+    if actual != LEGACY_CONTROL and (legacy_backup.exists() or v5_backup.exists()):
+        raise ValueError("V4/V5 backups belong to Control 0.1.96. Use a clean Control directory.")
     if backups:
         backup = backups[0]
         if any(p.read_bytes() != backup.read_bytes() for p in backups[1:]):
             raise ValueError("Conflicting server backups. Review manually.")
     current = server.read_bytes()
     original = backup.read_bytes() if backup.exists() else current
-    modified = patched_server(original)
+    modified = patched_server(original, actual)
     upgrading = None
     if legacy_backup.exists() and current == legacy_hook(modified):
         upgrading = "V4"
@@ -218,7 +227,7 @@ def run(control: Path, mode: str) -> str:
         if upgrading:
             return (f"{upgrading} hook recognized. Guard {status}. --apply will switch to V7.1.1 and keep "
                     f"the {upgrading} module inactive. Port local customizations separately. Dry run, no changes.")
-        return f"Compatible with Control {VERSION}. Guard {status}. Dry run, no changes."
+        return f"Compatible with Control {actual}. Guard {status}. Dry run, no changes."
     if mode != "apply":
         raise ValueError("Unknown operation")
 
